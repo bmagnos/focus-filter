@@ -16,14 +16,22 @@ Windows blocks the exe completely, double-click `start.bat` instead: it does the
 same.
 
 - The first start puts a **FocusFilter** shortcut on the desktop; use that from
-  then on. Keep `FocusFilter.exe` itself in this folder. If you move the folder,
-  start the exe there once and the shortcut is updated.
+  then on. It starts the installed copy in `%USERPROFILE%\.focusfilter\app`, so
+  the downloaded folder can be deleted afterwards.
+- Every start checks GitHub for a new version and downloads only the files that
+  changed. Without a connection it starts the version that's there.
+- Running `FocusFilter.exe` from any other download, older or newer, updates that same
+  installed copy and points the shortcut to it. Downloads from before December 25,
+  2026 can't update themselves: download it again once.
+- If you changed a file in the installed copy, an update replaces it and keeps yours in
+  `%USERPROFILE%\.focusfilter\replaced`. To work on the code, use your own clone and
+  start it with `.\start.bat --here` (or `python run.py`), which never updates.
 - From PowerShell, options are passed on to `run.py`, for example `.\start.bat --no-timing`.
 - Starting it again, or starting a newer version, replaces the copy that's
   already running: the old one closes and the sound comes back first.
 - `.\start.bat --setup-only` sets up and checks without starting.
 - Everything it installs is in `%USERPROFILE%\.focusfilter`. Delete that folder
-  (and the desktop shortcut) to remove it. A brand new PC may also need Microsoft's Visual C++ runtime;
+  (and the desktop shortcut) to remove it, including corrections saved in `app\data`. A brand new PC may also need Microsoft's Visual C++ runtime;
   the script installs that too, and Windows asks for permission (click Yes).
 - Windows "N" editions first need the Media Feature Pack (Settings > Apps >
   Optional features). The script says so if it's missing.

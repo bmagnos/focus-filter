@@ -60,7 +60,8 @@ git clone --depth 1 https://github.com/bmagnos/focus-filter
 ```
 
 Run `FocusFilter.exe`. The first start downloads Python and the dependencies (5 to 10 minutes)
-and adds a desktop shortcut. Trained models are included.
+and adds a desktop shortcut. Trained models are included. The shortcut checks for a new version
+on every start and downloads only the files that changed.
 
 See [docs/USAGE.md](docs/USAGE.md) for hotkeys, options and training.
 
