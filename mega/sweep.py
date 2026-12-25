@@ -32,7 +32,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 RUNS = os.path.join(HERE, "mega", "runs")
 FOLDS = 5
-LIVE_WEIGHT = 4.0       # frames from my own live streams (fix_*, auto_*) are drawn more often
+LIVE_WEIGHT = 4.0       # frames from live streams (fix_*, auto_*) are drawn more often
 SMALL_WIN = 0.003       # a slower model must beat a faster one by this much
 MS = {"mobilenet_v3_large": 24, "efficientnet_b0": 37, "efficientnet_b2": 52,
       "convnext_tiny": 100}  # per frame on a laptop, 4 threads

@@ -30,7 +30,7 @@ same.
 
 Needs Windows 10 version 2004 or newer, so the overlay can be hidden from
 screen capture. The trained models are in the repo, so sections 1 and 2 below
-are only for retraining (the footage I trained on isn't included). They need your own Python 3.13 with
+are only for retraining (the training footage isn't included). They need your own Python 3.13 with
 `pip install -r requirements.txt`.
 
 ## 1. Collect training data (automatic)
