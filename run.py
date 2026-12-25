@@ -447,6 +447,10 @@ def main():
 
     def tick_body(now):
         st["checks"] += 1
+        if st["shown"] and now - st.get("mute_at", 0) >= 1:
+            st["mute_at"] = now
+            if muter.keep():
+                print(f"[{time.strftime('%H:%M:%S')}] sound was back on during the break: muted again")
         for k in hk.poll():
             if k == "f8":
                 st["paused"] = not st["paused"]

@@ -22,6 +22,7 @@ Live capture (loopback) works even while Windows is muted; see run.py.
 import argparse
 import os
 import random
+import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
@@ -376,23 +377,35 @@ class AudioListener:
             # harmless for scoring, and it floods the console. soundcard installs
             # an "always" filter for it on import, so ours must come AFTER it.
             warnings.filterwarnings("ignore", message="data discontinuity")
-            spk = sc.default_speaker()
-            mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-            with mic.recorder(samplerate=SR, channels=1) as rec:
-                self.ok = True
-                while not self.stop:
-                    data = rec.record(numframes=SR // 10).reshape(-1)
-                    with self.lock:
-                        self.buf.extend(data)
-                        self._acc.append(data)
-                        if sum(len(a) for a in self._acc) >= SR:
-                            a = np.concatenate(self._acc)
-                            self._acc = []
-                            r = float(np.sqrt(np.mean(a ** 2)))
-                            if r > 1e-4:
-                                self.levels.append(r)
         except Exception as e:  # no audio: run.py falls back to video only
             self.ok, self.err = False, str(e)[:120]
+            return
+        while not self.stop:
+            try:
+                self._listen(sc)  # returns when the sound moves to another device
+            except Exception as e:  # device unplugged, or none right now: keep trying
+                self.ok, self.err = False, str(e)[:120]
+                time.sleep(1)
+
+    def _listen(self, sc):
+        spk = sc.default_speaker()
+        mic = sc.get_microphone(id=spk.id, include_loopback=True)
+        with mic.recorder(samplerate=SR, channels=1) as rec:
+            self.ok = True
+            while not self.stop:
+                data = rec.record(numframes=SR // 10).reshape(-1)
+                second = False
+                with self.lock:
+                    self.buf.extend(data)
+                    self._acc.append(data)
+                    if sum(len(a) for a in self._acc) >= SR:
+                        a = np.concatenate(self._acc)
+                        self._acc, second = [], True
+                        r = float(np.sqrt(np.mean(a ** 2)))
+                        if r > 1e-4:
+                            self.levels.append(r)
+                if second and sc.default_speaker().id != spk.id:
+                    return
 
     def latest(self):
         """(last SPAN_S seconds, typical 1 s rms) or (None, None) if not ready."""

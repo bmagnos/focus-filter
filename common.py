@@ -884,27 +884,57 @@ class BlackOverlay:
 
 # ------------------------------------------------------------------ mute ---
 class Muter:
-    """Mutes the default Windows output device; restores prior state."""
+    """Mutes the Windows output device in use; restores every device it touched.
+
+    The device is looked up each time, not once at the start: when headphones connect
+    or disconnect mid-stream, the sound moves to another device. keep() is called every
+    second during a break and mutes that one too, or again if something unmuted it."""
 
     def __init__(self):
-        from ctypes import POINTER, cast
-        from comtypes import CLSCTX_ALL
-        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+        self.on, self.touched = False, {}  # device id -> (volume control, was it muted before)
+        self._current()  # fail at the start, not at the first break
+
+    @staticmethod
+    def _current():
+        from pycaw.pycaw import AudioUtilities
         dev = AudioUtilities.GetSpeakers()
         try:
-            self.vol = dev.EndpointVolume  # newer pycaw
+            return dev.id, dev.EndpointVolume  # newer pycaw
         except AttributeError:
+            from ctypes import POINTER, cast
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import IAudioEndpointVolume
             iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-            self.vol = cast(iface, POINTER(IAudioEndpointVolume))
-        self.was_muted = False
+            return dev.GetId(), cast(iface, POINTER(IAudioEndpointVolume))
 
     def mute(self):
-        self.was_muted = bool(self.vol.GetMute())
-        self.vol.SetMute(1, None)
+        self.on = True
+        self.keep()
+
+    def keep(self):
+        """During a break: make sure the device in use is muted. True if it had to act."""
+        if not self.on:
+            return False
+        try:
+            dev, vol = self._current()
+            muted = bool(vol.GetMute())
+            if dev not in self.touched:
+                self.touched[dev] = (vol, muted)
+            if not muted:
+                vol.SetMute(1, None)
+            return not muted
+        except Exception:
+            return False  # between two devices: next second
 
     def unmute(self):
-        if not self.was_muted:
-            self.vol.SetMute(0, None)
+        self.on = False
+        for vol, was_muted in self.touched.values():
+            try:
+                if not was_muted:
+                    vol.SetMute(0, None)
+            except Exception:
+                pass  # that device is gone
+        self.touched = {}
 
 
 # --------------------------------------------------------------- hotkeys ---
