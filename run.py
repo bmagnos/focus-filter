@@ -36,6 +36,7 @@ import argparse
 import collections
 import csv
 import os
+import re
 import signal
 import sys
 import time
@@ -47,8 +48,8 @@ import torch
 
 from common import (DATA_DIR, MODEL_PATH, PREP_VERSION, PREV_MODEL_PATH, AdGate, TimedGate, BlackOverlay,
                     latest_version,
-                    Capturer, Embedder, Hotkeys, Muter, find_video_rect, load_target,
-                    make_head, overlap)
+                    Capturer, Embedder, FreezeCheck, Hotkeys, Muter, find_video_rect, load_target,
+                    make_head, minimize_own_console, overlap, touches, window_at)
 from replace_old import stop_others
 
 POLL_MS = 125          # aim for 8 checks per second (as fast as the CPU allows)
@@ -69,6 +70,9 @@ AUDIO_SR = 16000       # audio sample rate used by audio.py
 IDLE_AFTER_S = 1.0     # video hidden this long (other app, desktop, minimized) -> idle
 IDLE_POLL_MS = 500     # while idle, only look for the browser this often
 AWAY_RESET_S = 60.0    # idle longer than this: forget the old state, start from game
+ARM_S = 15.0           # block nothing until the game has been seen steadily for this long
+GONE_S = 20.0          # nothing has moved for this long: look for the video again
+SILENT_RMS = 1e-3      # quieter than this = no sound at all
 UNSETTLED_S = 5.0      # after a window move/resize or re-found video area, no auto-labels for this long
 ACTX_S = 15.0          # audio auto-labels: confident VIDEO context needed on each side
 ARUN_MAX = 4           # ...and the disagreeing audio must be at most this many 1 s chunks
@@ -186,6 +190,7 @@ def main():
     if not args.no_timing:
         gate = TimedGate(gate)
         print("Break-timing check: on (--no-timing to turn off)")
+    freeze = FreezeCheck()
     recent = collections.deque(maxlen=int(FIX_SECONDS * 1000 / POLL_MS))
     st = {"shown": False, "paused": False, "last_print": 0.0, "region": region, "checks": 0,
           "client": None, "probe": None, "probe_at": 0.0,
@@ -195,6 +200,8 @@ def main():
           "spike": None, "spike_pending": None, "spike_last_end": -1e9,
           "fhist": collections.deque(), "fh_last": 0.0, "fh_done": 0.0, "dip_buf": [],
           "bg": [], "bg_at": 0.0, "moved": [], "hunt_since": None, "hunt_hint": False, "hunt_said": 0.0, "misses": 0,
+          "armed": None, "page": None, "game_since": None,  # see check_armed
+          "frozen": False, "hidden": None, "was_at": None, "covered_said": False,
           "idle": True, "idle_since": time.time(), "hidden_since": None, "tested": False,
           "unsettled_until": 0.0, "resize_until": 0.0}  # window moved/resized: no auto-labels until then
 
@@ -296,7 +303,7 @@ def main():
 
     def apply(why):
         """Make overlay + mute match the gate's decision."""
-        want = gate.ad and not st["paused"] and not st["idle"]
+        want = gate.ad and not st["paused"] and not st["idle"] and not st["frozen"] and st["armed"]
         if want == st["shown"]:
             return
         st["shown"] = want
@@ -344,18 +351,45 @@ def main():
             st["hunt_hint"] = True
             print("  Still looking: make sure the video is playing and not covered.", flush=True)
         cl = target.client()
-        if cl is None or not target.on_screen(cl, overlay.hwnd()):
+        if cl is None:
             st["probe"] = None
             target.try_next()
         elif cl != st["client"] or st["probe"] is None:
-            st["client"], st["probe"] = cl, []
+            # other windows may cover part of the page: ignore what moves there
+            st["hidden"] = target.hidden_cells(cl, overlay.hwnd())
+            if st["hidden"].mean() > 0.9:
+                st["probe"] = None
+                target.try_next()
+            else:
+                st["client"], st["probe"] = cl, []
         else:
             st["probe"].append(snapshot(cl))
             if len(st["probe"]) >= PROBE_FRAMES:
+                hidden = st["hidden"] | target.hidden_cells(cl, overlay.hwnd())
+                h, w = st["probe"][0].shape
+                gone = cv2.resize(hidden.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                for f in st["probe"]:
+                    f[gone] = 0
                 video = video_in(st["probe"], cl)
                 st["probe"] = None
+                if video and touches(hidden, video, cl):
+                    if not st["covered_said"]:
+                        st["covered_said"] = True
+                        ny, nx = hidden.shape
+                        jj, ii = np.nonzero(hidden)
+                        k = np.argmin(np.hypot((ii + 0.5) / nx * cl["width"] + cl["left"]
+                                               - video["left"] - video["width"] / 2,
+                                               (jj + 0.5) / ny * cl["height"] + cl["top"]
+                                               - video["top"] - video["height"] / 2))
+                        who = window_at(cl["left"] + int((ii[k] + 0.5) * cl["width"] / nx),
+                                        cl["top"] + int((jj[k] + 0.5) * cl["height"] / ny))
+                        print(f'  The video is partly covered by "{who}": move that window away.',
+                              flush=True)
+                    video = None
                 last = st["moved"]
-                if video and last and overlap(last[-1], video)[0] >= 0.8:
+                back = video and st["was_at"] and st["was_at"][0] == target.hwnd \
+                    and overlap(st["was_at"][1], video)[0] >= 0.8
+                if back or video and last and overlap(last[-1], video)[0] >= 0.8:
                     adopt(video, cl, now)  # two checks agree
                 elif video:
                     st["moved"], st["misses"] = [video], 0
@@ -396,11 +430,57 @@ def main():
         if len(st["moved"]) >= (3 if inside > 0.9 else 2):
             adopt(video, cl, now)
 
+    def check_armed(now):
+        """Start by only watching: blocking begins once the game itself has been on for
+        ARM_S without a doubt. Starts over for another window or page (its title without
+        a "(3)" for new messages), but never in the middle of a block."""
+        if not st["shown"]:
+            page = (target.hwnd, re.sub(r"^\(\d+\)\s*", "", target.name))
+            if page != st["page"]:
+                if st["armed"] is not False:
+                    print(f"[{time.strftime('%H:%M:%S')}] waiting to see the game before "
+                          "blocking anything", flush=True)
+                st["page"], st["armed"], st["game_since"] = page, False, None
+        if st["armed"]:
+            return
+        if gate.ad or gate.avg > args.off or freeze.still_for(now) >= 1:
+            st["game_since"] = None
+        elif st["game_since"] is None:
+            st["game_since"] = now
+        elif now - st["game_since"] >= ARM_S:
+            st["armed"] = True
+            print(f"[{time.strftime('%H:%M:%S')}] game seen: ad breaks are blocked from now on",
+                  flush=True)
+
+    def check_frozen(frame, now):
+        """The picture stands still: uncover and unmute, so it's clear that the stream
+        stopped. If it goes on in the same break, it is covered again."""
+        silent = None  # not known
+        if listener is not None and listener.ok:
+            wave, _ = listener.latest()
+            if wave is not None:
+                silent = float(np.sqrt(np.mean(wave[-AUDIO_SR:] ** 2))) < SILENT_RMS
+        frozen = freeze.update(frame, now, silent)
+        if freeze.still_for(now) >= 1:  # no auto-labels from a still picture
+            st["unsettled_until"] = max(st["unsettled_until"], now + 1)
+        if frozen != st["frozen"]:
+            st["frozen"] = frozen
+            if frozen and not st["shown"]:
+                print(f"[{time.strftime('%H:%M:%S')}] video stands still", flush=True)
+            apply("video frozen" if frozen else "video moving again")
+        if frozen and freeze.still_for(now) >= GONE_S and not target.is_fullscreen():
+            # paused, ended, or another page in the same window: look again. If it plays
+            # on in the same place, one look is enough.
+            st["was_at"], st["moved"] = (target.hwnd, dict(st["region"])), []
+            st["client"] = st["probe"] = None
+            target.forget_video()
+
     def go_idle(why, now):
         """Video not visible: uncover, unmute and stop analysing until it is."""
         if st["idle"]:
             return
         st["idle"], st["idle_since"] = True, now
+        st["frozen"] = False
         apply("idle")
         if st["rec_until"]:
             st["rec_until"] = 0.0
@@ -418,6 +498,8 @@ def main():
                          "version 2004 or newer). The model would only see black.")
             st["tested"] = True
         st["idle"], st["hidden_since"] = False, None
+        freeze.reset(now)
+        st["game_since"] = None
         st["bg"], st["moved"], st["bg_at"] = [], [], now + RECHECK_S
         if st["probe"] is not None:
             st["client"] = st["probe"] = None  # interrupted while locating the video: redo
@@ -461,9 +543,11 @@ def main():
             elif st["idle"]:
                 print(f"[{time.strftime('%H:%M:%S')}] {k.upper()} ignored: idle, video not visible")
             elif k == "f9":
-                correct = "game" if gate.ad else "ad"
+                blocked = gate.ad and bool(st["armed"])  # while waiting, nothing is
+                correct = "game" if blocked else "ad"
                 n = save_corrections(list(recent), correct)
-                gate.force(not gate.ad, now, LOCK_SECONDS)
+                gate.force(not blocked, now, LOCK_SECONDS)
+                st["armed"] = True  # you decide
                 apply(f"manual fix, saved {n} frames as {correct.upper()}")
             elif k == "f10":  # toggle "record this as GAME"
                 if st["rec_until"]:
@@ -490,6 +574,7 @@ def main():
             return
         if st["hunt_since"] is not None:  # found it
             st["hunt_since"], st["hunt_hint"], st["probe"] = None, False, None
+            st["covered_said"] = False
         reg = target.region()
         if reg is None:
             go_idle("no browser open" if not target.hwnd else "browser minimized", now)
@@ -534,8 +619,11 @@ def main():
                 if len(st["probe"]) >= PROBE_FRAMES:
                     video = video_in(st["probe"], cl)
                     st["probe"] = None
-                    if video and video != st["region"]:
-                        adopt(video, cl, now)
+                    if video and overlap(st["region"], video)[0] >= 0.5:
+                        if video != st["region"]:
+                            adopt(video, cl, now)
+                    elif video:  # somewhere else altogether: a second look must agree
+                        st["moved"], st["bg"], st["bg_at"] = [video], [], now
         elif cl and not target.is_fullscreen():
             recheck(cl, now)
 
@@ -545,6 +633,7 @@ def main():
         if not resizing:
             frame = cap.grab()
             recent.append((now, frame))
+            check_frozen(frame, now)
             with torch.inference_mode():
                 p = torch.sigmoid(head(torch.from_numpy(embedder.embed([frame])))).item()
             if listener is not None and now - st["audio_at"] >= AUDIO_EVERY_S:
@@ -561,7 +650,7 @@ def main():
             # Spike/dip auto-labels still follow the VIDEO score.
             w_eff = args.audio_weight * (0.25 + 0.75 * st["info"])
             pf = p if pa is None else (1 - w_eff) * p + w_eff * pa
-            if not st["paused"] and not st["rec_until"]:
+            if not st["paused"] and not st["rec_until"] and st["armed"]:
                 track_spike(p, frame, now)
                 track_dip(p, frame, now)
                 if listener is not None:
@@ -577,11 +666,13 @@ def main():
                     st["rec_last"] = now
             elif not st["paused"] and gate.update(pf, now, fast_p=fast_p):
                 apply(f"p={gate.avg:.2f}")
+            check_armed(now)
         else:
             p = pa = float("nan")
 
         if now - st["last_print"] >= 1.0:
-            mode = "PAUSED" if st["paused"] else ("AD  " if gate.ad else "GAME")
+            mode = "PAUSED" if st["paused"] else (
+                "WAIT" if not st["armed"] else "STILL" if st["frozen"] else "AD  " if gate.ad else "GAME")
             rate = st["checks"] / max(1e-6, now - st["last_print"]) if st["last_print"] else 0
             aud = "" if listener is None else (
                 f"  audio {pa:.2f} (info {st['info']:.1f})" if pa is not None else
@@ -596,12 +687,14 @@ def main():
     if not target.hwnd:
         print("IDLE: waiting for a browser window. Open the game in Firefox, Chrome, Edge...")
     print("Running. F8 pause, F9 'it's wrong', F10 record as GAME, Ctrl+C quit.")
+    restore_console = minimize_own_console()
     root.after(POLL_MS, tick)
     try:
         root.mainloop()
     finally:
         if st["shown"]:
             muter.unmute()
+        restore_console()
         if listener is not None:
             listener.close()
         try:

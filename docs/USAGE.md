@@ -76,8 +76,17 @@ Open the game in Firefox, Chrome, Edge or another browser, then start
 
 It never asks you to mark anything. It waits until a browser window is on screen,
 attaches to it, finds the playing video in it, and keeps following it: moving or resizing the window, fullscreen, theatre mode,
-scrolling. The video has to be playing and visible to be found. If it ever
-sticks to a wrong area, start it with `.\start.bat --forget`.
+scrolling. The video has to be playing and not covered by another window to be
+found; its own window minimizes itself (it's in the taskbar, close it with
+Ctrl+C). If it ever sticks to a wrong area, start it with `.\start.bat --forget`.
+
+It starts by only watching. Ad breaks are blocked once the game itself has been
+on steadily for 15 seconds, and it starts over like that for another page or
+window. F9 skips the wait.
+
+If the picture freezes during a break (buffering, stream down), the block and the
+mute are removed. If the video goes on in the same break, it is blocked again.
+After 20 seconds of standing still it looks for the video anew.
 
 It only ever works on an open browser window. When the desktop or another app
 is in front of the video, or the browser is minimized or closed, it sits idle:

@@ -627,6 +627,24 @@ class BrowserTarget:
             root = _below(overlay_hwnd, x, y)
         return root == self.hwnd
 
+    def hidden_cells(self, cl, overlay_hwnd=None, nx=32, ny=20):
+        """Grid (ny x nx) over the browser page: True where another window covers it."""
+        out = np.zeros((ny, nx), bool)
+        for j in range(ny):
+            for i in range(nx):
+                x = cl["left"] + int((i + 0.5) * cl["width"] / nx)
+                y = cl["top"] + int((j + 0.5) * cl["height"] / ny)
+                root = _root_at(x, y)
+                if overlay_hwnd and root == overlay_hwnd:
+                    root = _below(overlay_hwnd, x, y)
+                out[j, i] = root != self.hwnd
+        return out
+
+    def forget_video(self):
+        """The video is no longer where it was: it has to be found again."""
+        self.info["rel"] = None
+        self.known.pop(self.hwnd, None)
+
     def client(self):
         """The browser's content area on screen (mss dict), or None."""
         if not self.hwnd or ctypes.windll.user32.IsIconic(self.hwnd):
@@ -659,6 +677,91 @@ def overlap(a, b):
     inter = max(0, w) * max(0, h)
     aa, bb = a["width"] * a["height"], b["width"] * b["height"]
     return inter / (aa + bb - inter), inter / bb
+
+
+def touches(hidden, box, cl):
+    """Is any of `box` (screen coords), or the edge right around it, covered? Then only
+    part of the video can be seen and its size would be measured wrong."""
+    ny, nx = hidden.shape
+    cw, ch = cl["width"] / nx, cl["height"] / ny
+    x, y = box["left"] - cl["left"], box["top"] - cl["top"]
+    i0, i1 = int(x / cw - 0.5), int((x + box["width"]) / cw + 0.5)
+    j0, j1 = int(y / ch - 0.5), int((y + box["height"]) / ch + 0.5)
+    return bool(hidden[max(0, j0):j1 + 1, max(0, i0):i1 + 1].any())
+
+
+def window_at(x, y):
+    """Title (or program) of the window at a screen point, for messages."""
+    h = _root_at(x, y)
+    return (_win_text(h) or _exe_name(h) or "another window")[:60] if h else "another window"
+
+
+def minimize_own_console():
+    """The window FocusFilter.exe or start.bat opens tends to land right on top of the
+    video. Minimize it, but only if it is ours alone: a terminal the user opened and
+    typed the command in is left as it is. Returns a function that brings it back."""
+    import psutil
+    k, u = ctypes.windll.kernel32, ctypes.windll.user32
+    k.GetConsoleWindow.restype = ctypes.c_void_p
+    hwnd = k.GetConsoleWindow()
+    buf = (ctypes.c_ulong * 64)()
+    pids = list(buf[:min(k.GetConsoleProcessList(buf, 64), 64)])
+    started = False
+    try:
+        for pid in pids:
+            p = psutil.Process(pid)
+            name, line = p.name().lower(), " ".join(p.cmdline()).lower()
+            if name == "focusfilter.exe" or "start.ps1" in line or "start.bat" in line:
+                started = True
+            elif not name.startswith("python"):
+                return lambda: None  # someone's own terminal
+    except psutil.Error:
+        return lambda: None
+    if not hwnd or not started:
+        return lambda: None
+    u.ShowWindow(ctypes.c_void_p(hwnd), 7)  # SW_SHOWMINNOACTIVE
+    return lambda: u.ShowWindow(ctypes.c_void_p(hwnd), 4)  # SW_SHOWNOACTIVATE
+
+
+class FreezeCheck:
+    """Has the video stopped (buffering, stream down, paused, or no video at all)?
+
+    Still = almost no pixel changed for a while. A small moving part, like a loading
+    spinner, doesn't count as moving. An ad can also show a still picture for a few
+    seconds, but then its sound goes on, so silence makes it certain sooner."""
+
+    STILL_S = {True: 3.0, None: 6.0, False: 20.0}  # silent: yes, not known, no
+    BACK_S = 1.0  # moving again for this long: it's back
+    EVERY_S, DIFF, SHARE = 0.5, 8, 0.02
+
+    def __init__(self):
+        self.reset(0.0)
+
+    def reset(self, now):
+        self.ref, self.at, self.frozen = None, now, False
+        self.last_move, self.moving_since = now, None
+
+    def still_for(self, now):
+        return now - self.last_move
+
+    def update(self, frame, now, silent):
+        """frame: small BGR capture of the video. Returns True while it is frozen."""
+        if self.ref is not None and now - self.at < self.EVERY_S:
+            return self.frozen
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY).astype(np.int16)
+        moved = (self.ref is None or self.ref.shape != g.shape
+                 or float((np.abs(g - self.ref) > self.DIFF).mean()) > self.SHARE)
+        self.ref, self.at = g, now
+        if moved:
+            self.last_move = now
+            self.moving_since = self.moving_since if self.moving_since is not None else now
+            if self.frozen and now - self.moving_since >= self.BACK_S:
+                self.frozen = False
+        else:
+            self.moving_since = None
+            if self.still_for(now) >= self.STILL_S[silent]:
+                self.frozen = True
+        return self.frozen
 
 
 def find_video_rect(frames, min_frac=0.08):
@@ -705,6 +808,13 @@ def find_video_rect(frames, min_frac=0.08):
     area = float(mask[y0:y1, x0:x1].sum())
     if w * h < min_frac * W * H or area < 0.25 * w * h or w < 2 * h / 3:
         return None  # too small, too sparse, or a tall strip (chat, ticker): not a video
+    if h > 1.15 * h16 and not 1.25 <= w / h <= 1.42:
+        return None  # neither 16:9 nor 4:3: a page being scrolled or loaded
+    # a video changes all the time, a page that loads or jumps only now and then
+    box = np.stack(frames)[:, y0:y0 + h, x0:x0 + w].astype(np.int16)
+    busy = (np.abs(np.diff(box, axis=0)) > 3).mean(axis=(1, 2)) > 0.02
+    if busy.mean() < 0.6:
+        return None
     return x0, y0, w, h
 
 
