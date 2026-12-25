@@ -278,22 +278,80 @@ function Test-Setup {
     try { & $Py (Join-Path $Repo 'check_setup.py') *> $null; return $LASTEXITCODE -eq 0 } catch { return $false }
 }
 
-# An older download that can't update itself (it made the shortcut before): give it this
-# script, so starting it by accident doesn't bring the old version back.
-function Update-OldDownload {
-    try {
-        $note = Join-Path $Base 'shortcut.txt'
-        if (-not (Test-Path -LiteralPath $note)) { return }
-        $dir = Split-Path ([IO.File]::ReadAllText($note).Trim())
-        $script = Join-Path $dir 'start.ps1'
-        if ($dir.TrimEnd('\') -eq $App.TrimEnd('\') -or (Test-Path -LiteralPath (Join-Path $dir '.git')) -or
-            -not (Test-Path -LiteralPath $script)) { return }
-        $t = [IO.File]::ReadAllText($script)
-        if ($t -match 'Sets up focusfilter on a plain Windows laptop' -and $t -notmatch 'installed\.json') {
-            Copy-Item -LiteralPath (Join-Path $App 'start.ps1') $script -Force
-            Write-Host "The older copy in $dir now starts this version too."
+# Other copies of focusfilter on this PC: where the desktop shortcuts and our note point,
+# and what lies in Downloads, Desktop and Documents. Never a git clone (someone works on
+# it), the installed copy, or the folder this was just started from.
+function Find-OldCopies {
+    $dirs = New-Object Collections.ArrayList
+    $note = Join-Path $Base 'shortcut.txt'
+    if (Test-Path -LiteralPath $note) { [void]$dirs.Add((Split-Path ([IO.File]::ReadAllText($note).Trim()))) }
+    $roots = @()
+    if ($env:FOCUSFILTER_SEARCH) { $roots = @($env:FOCUSFILTER_SEARCH) }       # for tests
+    elseif (-not $env:FOCUSFILTER_HOME) {
+        $key = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -ErrorAction SilentlyContinue
+        $roots = @($key.'{374DE290-123F-4565-9164-39C4925E467B}', [Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('MyDocuments'))
+    }
+    foreach ($r in $roots) {
+        if (-not $r -or -not (Test-Path -LiteralPath $r)) { continue }
+        foreach ($l in @(Get-ChildItem -LiteralPath $r -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
+            $t = (New-Object -ComObject WScript.Shell).CreateShortcut($l.FullName).TargetPath
+            if ($t -like '*\FocusFilter.exe') { [void]$dirs.Add((Split-Path $t)) }
         }
-    } catch { }
+        foreach ($f in @(Get-ChildItem -LiteralPath $r -Filter 'FocusFilter.exe' -File -Recurse -Depth 3 -ErrorAction SilentlyContinue)) {
+            [void]$dirs.Add($f.DirectoryName)
+        }
+    }
+    $keep = @($App, $env:FOCUSFILTER_FROM | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') })
+    foreach ($d in @($dirs | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') } | Sort-Object -Unique)) {
+        $run = Join-Path $d 'run.py'
+        if ($d -in $keep -or (Test-Path -LiteralPath (Join-Path $d '.git')) -or -not (Test-Path -LiteralPath $run) -or
+            -not (Test-Path -LiteralPath (Join-Path $d 'start.ps1'))) { continue }
+        if ([IO.File]::ReadAllText($run) -match 'The live blocker\.') { $d }
+    }
+}
+
+# Put them in the Recycle Bin. Corrections saved there move to the installed copy. A folder
+# with anything in it that isn't ours stays, but starts the installed copy from then on.
+function Remove-OldCopies {
+    try { $found = @(Find-OldCopies) } catch { return }
+    if (-not $found) { return }
+    $ours = @(([IO.File]::ReadAllText((Join-Path $App 'installed.json')) | ConvertFrom-Json).files | ForEach-Object { $_.path })
+    foreach ($d in $found) {
+        try {
+            $all = @(Get-ChildItem -LiteralPath $d -Recurse -Force)
+            $other = @($all | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.FullName.Substring($d.Length + 1).Replace('\', '/') } |
+                Where-Object { $_ -notin $ours -and $_ -notmatch '^(data|training|audio_cache|replay_cache)/|(^|/)__pycache__/|^broadcasts/tv_2008\.|^(region\.json|replay_cache\.npz|model_prev\.pt)$' })
+            $links = @($all | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint -and $_.PSIsContainer })
+            $fixed = -not $d.StartsWith('\\') -and (New-Object IO.DriveInfo $d.Substring(0, 1)).DriveType -eq 'Fixed'   # others have no Recycle Bin
+            if ($other -or $links -or -not $fixed) {
+                Copy-Item -LiteralPath (Join-Path $App 'start.ps1') (Join-Path $d 'start.ps1') -Force
+                $why = if ($other) { "it also contains $($other[0])" } else { 'it is on another kind of drive' }
+                Write-Host "Left the old copy in $d ($why). It now starts the installed version."
+                continue
+            }
+            & $Py (Join-Path $Repo 'replace_old.py') $d      # stop it if it runs from there
+            if ($LASTEXITCODE -ne 0) { throw 'it is still running' }
+            $data = Join-Path $d 'data'
+            if (Test-Path -LiteralPath $data) {
+                foreach ($f in @(Get-ChildItem -LiteralPath $data -Recurse -File -Force)) {
+                    $to = Join-Path $App ('data' + $f.FullName.Substring($data.Length))
+                    if (Test-Path -LiteralPath $to) {     # same day in both: keep both
+                        if ((Get-FileHash -LiteralPath $to).Hash -eq (Get-FileHash -LiteralPath $f.FullName).Hash) { continue }
+                        $to = Join-Path $App ("data\from_old_$(Get-Date -Format yyyyMMdd)" + $f.FullName.Substring($data.Length))
+                    }
+                    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+                    Copy-Item -LiteralPath $f.FullName $to
+                }
+            }
+            Add-Type -AssemblyName Microsoft.VisualBasic
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($d, 'OnlyErrorDialogs', 'SendToRecycleBin')
+            Write-Host "Moved the old copy in $d to the Recycle Bin."
+            $up = Split-Path $d                           # unzipping often makes a folder in a folder
+            if ((Split-Path $up -Leaf) -like 'focus-filter*' -and -not (Get-ChildItem -LiteralPath $up -Force)) { Remove-Item -LiteralPath $up }
+        } catch {
+            Write-Host "Couldn't remove the old copy in $d ($($_.Exception.Message))."
+        }
+    }
 }
 
 # Made (or pointed to the installed copy) whenever the installer runs. Starting from the
@@ -342,12 +400,13 @@ try {
         $next = Join-Path $App 'start.ps1'
         if ((Test-Path -LiteralPath (Join-Path $App 'installed.json')) -and ($changed -or -not $inApp)) {
             $flag = if ($inApp) { '--updated' } else { '--installed' }
+            $env:FOCUSFILTER_FROM = $Repo
             & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $next $flag @PassArgs
             exit $LASTEXITCODE
         }
     }
     Install-Libraries
-    if ($Installed) { Update-OldDownload }   # before the note is changed
+    if ($HandedOver -and -not $SetupOnly) { Remove-OldCopies }   # before the note is changed
     if (-not $Here) { Add-DesktopShortcut }
     if ($SetupOnly) { exit 0 }
     Set-Location $Repo

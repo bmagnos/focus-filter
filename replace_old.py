@@ -38,10 +38,20 @@ def _is_run_py(p):
         return False
 
 
-def find_others():
+def _folder(p):
+    """The folder a running copy was started from ("" if it can't be read)."""
+    try:
+        script = next((a for a in p.cmdline()[1:] if not a.startswith("-")), "")
+        return os.path.normcase(os.path.dirname(os.path.realpath(os.path.join(p.cwd(), script))))
+    except (psutil.Error, OSError):
+        return ""
+
+
+def find_others(folder=None):
     me = psutil.Process()
     mine = {me.pid} | {p.pid for p in me.parents()} | {p.pid for p in me.children(recursive=True)}
-    return [p for p in psutil.process_iter() if p.pid not in mine and _is_run_py(p)]
+    return [p for p in psutil.process_iter() if p.pid not in mine and _is_run_py(p)
+            and (folder is None or _folder(p) == os.path.normcase(os.path.realpath(folder)))]
 
 
 def _launchers(p):
@@ -90,9 +100,9 @@ def _unmute():
         print(f"Couldn't turn the sound back on ({e}). Check the volume icon.")
 
 
-def stop_others(wait_s=8.0):
-    """Stop every other running copy. True if none is left."""
-    old = find_others()
+def stop_others(wait_s=8.0, folder=None):
+    """Stop every other running copy (or only those running from folder). True if none is left."""
+    old = find_others(folder)
     if not old:
         return True
     launchers = {q.pid: q for p in old for q in _launchers(p)}
@@ -125,4 +135,4 @@ def stop_others(wait_s=8.0):
 
 
 if __name__ == "__main__":
-    sys.exit(0 if stop_others() else 3)  # 3 = still running (1 would be any crash)
+    sys.exit(0 if stop_others(folder=sys.argv[1] if len(sys.argv) > 1 else None) else 3)  # 3 = still running (1 would be any crash)
