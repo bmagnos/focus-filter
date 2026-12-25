@@ -125,10 +125,15 @@ It also labels data by itself while it runs: short ad-like blips during play
 are saved as game frames, and odd frames deep inside a break as ad frames
 (`data/auto_<date>/`, `data/audio_auto_<date>/`).
 
-The overlay is black by default. To show pictures instead, make a `paintings/`
-folder with images and a `credits.json`: a list of
-`{"file": "a.jpg", "title": "...", "artist": "...", "date": "..."}`. Each break shows a
-different one.
+Each break shows a different Renaissance painting, with a short note about it.
+`paintings.json` lists 612 of them, all public domain, with links to the museums
+that own them (National Gallery of Art, The Met, Rijksmuseum, Art Institute of
+Chicago, Cleveland Museum of Art). The images are not in the repo: they are downloaded
+in the background while it runs, one every few seconds, into `paintings/` (a few
+hundred MB). Until the first ones are there, the overlay is black.
+`python paintings.py` fetches them all at once. To add your own, put images and a
+`credits.json` in `paintings/`: a list of
+`{"file": "a.jpg", "title": "...", "artist": "...", "date": "...", "note": "..."}`.
 
 ## Models
 

@@ -8,10 +8,13 @@ import ctypes
 import json
 import os
 import queue
+import re
 import time
 
 import cv2
 import numpy as np
+
+import paintings
 
 WINDOWS = hasattr(ctypes, "windll")
 if WINDOWS:
@@ -871,45 +874,20 @@ def exclude_from_capture(win):
     return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
 
 
-class Paintings:
-    """Optional pictures (paintings/ with a credits.json) shown on the overlay during
-    breaks: a different one each time (shuffled deck, no repeats until all have
-    been shown). Not included in the repo; without them the overlay is black."""
-
-    def __init__(self):
-        d = os.path.join(HERE, "paintings")
-        try:
-            meta = json.load(open(os.path.join(d, "credits.json"), encoding="utf-8"))
-        except Exception:
-            meta = []
-        self.items = [m for m in meta if os.path.exists(os.path.join(d, m["file"]))]
-        self.dir, self.deck = d, []
-
-    def next(self):
-        if not self.items:
-            return None, None
-        if not self.deck:
-            import random
-            self.deck = random.sample(self.items, len(self.items))
-        m = self.deck.pop()
-        from PIL import Image
-        return Image.open(os.path.join(self.dir, m["file"])).convert("RGB"), m
-
-
 class BlackOverlay:
-    """Covers the video during breaks, in black or with a picture (see Paintings)."""
+    """Covers the video during breaks, with a painting and its story (see paintings.py)."""
 
     def __init__(self, root, region):
         self.win = tk.Toplevel(root)
         self.win.overrideredirect(True)
         self.win.configure(bg="black")
-        self.paintings, self.img, self.meta, self.photo = Paintings(), None, None, None
+        self.deck, self.img, self.meta, self.photo = paintings.Deck(), None, None, None
         self.pic = tk.Label(self.win, bg="black", bd=0)
         self.pic.place(relx=0.5, rely=0.5, anchor="center")
         # small status line at the bottom (the overlay is invisible to the
         # capture, so nothing here ever reaches the model)
         self.caption = tk.Label(self.win, text="", bg="black", fg="#8a8a8a",
-                                font=("Segoe UI", 10), justify="center")
+                                font=("Segoe UI", 10), justify="center", pady=4)
         self.caption.place(relx=0.5, rely=1.0, anchor="s")
         self.region = region
         self.move(region)
@@ -938,7 +916,18 @@ class BlackOverlay:
     def _fit(self):
         """Scale the current painting to fit the overlay (letterboxed in black)."""
         from PIL import Image, ImageTk
-        W, H = self.region["width"], self.region["height"] - 40   # room for the caption
+        # title, note, keys; in a small window the note loses sentences from the end
+        self.caption.configure(wraplength=max(100, int(self.region["width"] * 0.9)))
+        note = re.split(r"(?<=[.!?]) (?=[A-Z\"])", (self.meta or {}).get("note") or "")
+        while True:
+            self.caption.configure(text="\n".join(
+                x for x in (self.title, " ".join(note), "Ad break, muted   ·   F9 if wrong   ·   F8 pause") if x))
+            self.caption.update_idletasks()
+            text_h = self.caption.winfo_reqheight()
+            if not note or text_h <= 0.35 * self.region["height"]:
+                break
+            note.pop()
+        W, H = self.region["width"], self.region["height"] - text_h - 8
         if self.img is None or W < 10 or H < 10:
             self.pic.configure(image="")
             return
@@ -947,17 +936,16 @@ class BlackOverlay:
                              Image.LANCZOS)
         self.photo = ImageTk.PhotoImage(im)      # keep a reference or Tk drops it
         self.pic.configure(image=self.photo)
-        self.pic.place(relx=0.5, rely=0.5, y=-20, anchor="center")
+        self.pic.place(relx=0.5, rely=0.5, y=-text_h // 2, anchor="center")
 
     def _new_painting(self):
         try:
-            self.img, self.meta = self.paintings.next()
+            self.img, self.meta = self.deck.next()
         except Exception:
             self.img, self.meta = None, None
         m = self.meta
-        art = ("  -  ".join(x for x in (m["title"], ", ".join(
-            y for y in (m["artist"], m["date"]) if y)) if x) + "   ·   ") if m else ""
-        self.caption.configure(text=f"{art}Ad break, muted   ·   F9 if wrong   ·   F8 pause")
+        by = ", ".join(x for x in (m.get("artist"), m.get("date")) if x) if m else ""
+        self.title = "  -  ".join(x for x in (m.get("title"), by) if x) if m else ""
         try:
             self._fit()
         except Exception:

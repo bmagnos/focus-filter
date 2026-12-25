@@ -71,6 +71,7 @@ See [docs/USAGE.md](docs/USAGE.md) for hotkeys, options and training.
 |---|---|
 | `run.py` | main program |
 | `common.py` | capture, overlay, decision logic, timing model |
+| `paintings.py`, `paintings.json` | paintings shown during breaks, downloaded from museum sites |
 | `train.py`, `audio.py` | model training and evaluation |
 | `collect.py`, `mine.py` | dataset collection |
 | `replay.py`, `eval_timing.py` | offline tests |

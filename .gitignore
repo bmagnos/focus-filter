@@ -5,6 +5,7 @@ audio_cache/
 replay_cache/
 replay_cache.npz
 broadcasts/sheets/
+paintings/
 mega/runs/
 focusfilter-mega.tar
 edge_cases.jpg

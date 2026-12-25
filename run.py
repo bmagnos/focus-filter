@@ -50,6 +50,7 @@ from common import (DATA_DIR, MODEL_PATH, PREP_VERSION, PREV_MODEL_PATH, AdGate,
                     latest_version,
                     Capturer, Embedder, FreezeCheck, Hotkeys, Muter, find_video_rect, load_target,
                     make_head, minimize_own_console, overlap, touches, window_at)
+import paintings
 from replace_old import stop_others
 
 POLL_MS = 125          # aim for 8 checks per second (as fast as the CPU allows)
@@ -687,6 +688,9 @@ def main():
     if not target.hwnd:
         print("IDLE: waiting for a browser window. Open the game in Firefox, Chrome, Edge...")
     print("Running. F8 pause, F9 'it's wrong', F10 record as GAME, Ctrl+C quit.")
+    coming = paintings.fetch_in_background()
+    if coming:
+        print(f"Fetching {coming} paintings for the ad breaks in the background.")
     restore_console = minimize_own_console()
     root.after(POLL_MS, tick)
     try:
