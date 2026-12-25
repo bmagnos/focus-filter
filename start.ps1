@@ -324,7 +324,9 @@ function Remove-OldCopies {
             $links = @($all | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint -and $_.PSIsContainer })
             $fixed = -not $d.StartsWith('\\') -and (New-Object IO.DriveInfo $d.Substring(0, 1)).DriveType -eq 'Fixed'   # others have no Recycle Bin
             if ($other -or $links -or -not $fixed) {
-                Copy-Item -LiteralPath (Join-Path $App 'start.ps1') (Join-Path $d 'start.ps1') -Force
+                $a = Join-Path $App 'start.ps1'; $b = Join-Path $d 'start.ps1'
+                if ((Get-FileHash -LiteralPath $a).Hash -eq (Get-FileHash -LiteralPath $b).Hash) { continue }   # said so before
+                Copy-Item -LiteralPath $a $b -Force
                 $why = if ($other) { "it also contains $($other[0])" } else { 'it is on another kind of drive' }
                 Write-Host "Left the old copy in $d ($why). It now starts the installed version."
                 continue
@@ -406,7 +408,7 @@ try {
         }
     }
     Install-Libraries
-    if ($HandedOver -and -not $SetupOnly) { Remove-OldCopies }   # before the note is changed
+    if (-not $Here -and -not $SetupOnly -and $Repo.TrimEnd('\') -eq $App.TrimEnd('\')) { Remove-OldCopies }   # before the note is changed
     if (-not $Here) { Add-DesktopShortcut }
     if ($SetupOnly) { exit 0 }
     Set-Location $Repo

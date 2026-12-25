@@ -24,9 +24,9 @@ same.
   the program can't start because Python or a library is broken, those are installed again.
 - Running `FocusFilter.exe` from any other download, older or newer, updates that same
   installed copy and points the shortcut to it. Downloads from before December 25,
-  2026 can't update themselves: download it again once. After an
-  install or update, other copies in Downloads, Desktop and Documents are moved to the
-  Recycle Bin, and corrections saved in them to the installed copy. Git clones and folders
+  2026 can't update themselves: download it again once. Other
+  copies in Downloads, Desktop and Documents are moved to the Recycle Bin at the next
+  start, and corrections saved in them to the installed copy. Git clones and folders
   that contain anything else are left alone.
 - If you changed a file in the installed copy, the next start replaces it and keeps yours in
   `%USERPROFILE%\.focusfilter\replaced`. To work on the code, use your own clone and
