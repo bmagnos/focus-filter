@@ -5,19 +5,22 @@ How to install, run and retrain it. For what it is and how it works, see the
 
 ## Start it on any Windows laptop
 
-Download the repo (green **Code** button, **Download ZIP**, then unzip it; or
-`git clone --depth 1 https://github.com/bmagnos/focus-filter`). Open the folder
-and double-click **`FocusFilter.exe`**. It installs everything, including the
-trained model, and starts. Nothing needs to be installed first, not even Python.
-The first run downloads its own Python and the libraries (a few hundred MB,
-5-10 minutes), checks that everything loads, and starts. After that it starts right away. If Windows warns about an unknown
-publisher, choose **More info**, then **Run anyway** (mostly with the ZIP). If
-Windows blocks the exe completely, double-click `start.bat` instead: it does the
-same.
+Download [FocusFilter.exe](https://github.com/bmagnos/focus-filter/raw/main/FocusFilter.exe),
+open it and click **Install FocusFilter**. That one file is enough, and nothing needs to be
+installed first, not even Python. It downloads the program with the trained models, its own
+Python and the libraries (2 to 10 minutes, about 1 GB on disk), checks that everything
+loads, and starts. Cloning the repo and starting `FocusFilter.exe` from there does the same.
 
-- The first start puts a **FocusFilter** shortcut on the desktop; use that from
-  then on. It starts the installed copy in `%USERPROFILE%\.focusfilter\app`, so
-  the downloaded folder can be deleted afterwards.
+The file is not code-signed, so Windows shows "Windows protected your PC" the first time:
+choose **More info**, then **Run anyway**. If a PC refuses it completely, clone or download
+the repo and double-click `start.bat`: it does the same in a terminal.
+
+- The window shows the current state and how to use it. Closing it stops everything and
+  turns the sound back on. If something fails, the full log is `%USERPROFILE%\.focusfilter\log.txt`
+  (**Show technical details**).
+- The first start puts a **FocusFilter** shortcut on the desktop and in the start menu; use
+  that from then on. It starts the installed copy in `%USERPROFILE%\.focusfilter\app`, so the
+  downloaded file can be deleted afterwards.
 - Every start checks GitHub for a new version and installs it: only the files that
   changed are downloaded. Without a connection it starts the version that's there.
 - Every start also checks the installed files and replaces missing or damaged ones. If
@@ -35,9 +38,10 @@ same.
 - Starting it again, or starting a newer version, replaces the copy that's
   already running: the old one closes and the sound comes back first.
 - `.\start.bat --setup-only` sets up and checks without starting.
-- Everything it installs is in `%USERPROFILE%\.focusfilter`. Delete that folder
-  (and the desktop shortcut) to remove it, including corrections saved in `app\data`. A brand new PC may also need Microsoft's Visual C++ runtime;
-  the script installs that too, and Windows asks for permission (click Yes).
+- To remove it: Settings > Apps > FocusFilter > Uninstall. That deletes everything in
+  `%USERPROFILE%\.focusfilter`, including corrections saved in `app\data`.
+- A brand new PC may also need Microsoft's Visual C++ runtime; it installs that too, and
+  Windows asks for permission (click Yes).
 - Windows "N" editions first need the Media Feature Pack (Settings > Apps >
   Optional features). The script says so if it's missing.
 
@@ -82,8 +86,8 @@ Open the game in Firefox, Chrome, Edge or another browser, then start
 It never asks you to mark anything. It waits until a browser window is on screen,
 attaches to it, finds the playing video in it, and keeps following it: moving or resizing the window, fullscreen, theatre mode,
 scrolling. The video has to be playing and not covered by another window to be
-found; its own window minimizes itself (it's in the taskbar, close it with
-Ctrl+C). If it ever sticks to a wrong area, start it with `.\start.bat --forget`.
+found. Its own window may lie over the video: it is left out of the picture that is
+analysed. If it ever sticks to a wrong area, start it with `.\start.bat --forget`.
 
 It starts by only watching. Ad breaks are blocked once the game itself has been
 on steadily for 15 seconds, and it starts over like that for another page or
@@ -99,7 +103,11 @@ nothing covered, nothing muted, nothing analysed or saved. It carries on by
 itself when the video is visible again. If that happens during an ad break, the
 sound comes back while you're away.
 
-While it's running:
+During a break the whole video is covered. The player's own buttons still work: move the
+mouse to the bottom edge of the video and that strip opens up. Clicks always go through
+the painting to the page.
+
+While it's running (the window has buttons for the first two):
 
 - **F8**: pause/resume.
 - **F9**: "it's wrong right now". This flips the state immediately and saves
@@ -107,7 +115,7 @@ While it's running:
   in training, so run `train.py` again now and then.
 - **F10**: "record as GAME". Keeps the video shown and saves up to 60 s of
   frames as game corrections.
-- **Ctrl+C** in the terminal: quit. Sound is restored.
+- **Close the window**: quit. Sound is restored. (Ctrl+C when started from a terminal.)
 
 How it decides:
 

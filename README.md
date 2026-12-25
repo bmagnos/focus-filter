@@ -53,15 +53,19 @@ broadcasts; for other content, collect matching data and retrain ([docs/USAGE.md
 
 ## Install
 
-Requires Windows 10 2004 or later.
+Windows 10 (2004) or later. Nothing else has to be installed first.
 
-```
-git clone --depth 1 https://github.com/bmagnos/focus-filter
-```
+1. Download [FocusFilter.exe](https://github.com/bmagnos/focus-filter/raw/main/FocusFilter.exe)
+   and open it.
+2. Click **Install FocusFilter**. It downloads Python, the libraries and the trained models
+   (2 to 10 minutes, about 1 GB on disk), then starts.
+3. From then on, use the **FocusFilter** icon on the desktop.
 
-Run `FocusFilter.exe`. The first start downloads Python and the dependencies (5 to 10 minutes)
-and adds a desktop shortcut. Trained models are included. The shortcut checks for a new version
-on every start and downloads only the files that changed.
+The program is not code-signed yet, so Windows shows "Windows protected your PC" the first
+time. Choose **More info**, then **Run anyway**. The source is in [launcher/](launcher).
+
+The window shows what it is doing and how to use it. Closing it stops the program. It updates
+itself on start and can be removed under Settings > Apps.
 
 See [docs/USAGE.md](docs/USAGE.md) for hotkeys, options and training.
 
@@ -70,6 +74,7 @@ See [docs/USAGE.md](docs/USAGE.md) for hotkeys, options and training.
 | | |
 |---|---|
 | `run.py` | main program |
+| `launcher/`, `start.ps1` | app window, installer, updates |
 | `common.py` | capture, overlay, decision logic, timing model |
 | `paintings.py`, `paintings.json` | paintings shown during breaks, downloaded from museum sites |
 | `train.py`, `audio.py` | model training and evaluation |
