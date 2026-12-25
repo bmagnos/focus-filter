@@ -378,6 +378,41 @@ function Add-DesktopShortcut {
     }
 }
 
+# The start menu, and an entry under Settings > Apps, so it can be removed like any other
+function Add-WindowsEntry {
+    if ($env:FOCUSFILTER_HOME) { return }     # a test
+    try {
+        $exe = Join-Path $App 'FocusFilter.exe'
+        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FocusFilter'
+        if (Test-Path $key) { return }
+        $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path ([Environment]::GetFolderPath('Programs')) 'FocusFilter.lnk'))
+        $s.TargetPath = $exe
+        $s.WorkingDirectory = $App
+        $s.Description = 'Blocks commercials in live streams'
+        $s.Save()
+        New-Item -Path $key -Force | Out-Null
+        $values = @{ DisplayName = 'FocusFilter'; DisplayIcon = $exe; Publisher = 'bmagnos'; InstallLocation = $App
+                     UninstallString = "`"$exe`" --uninstall"; URLInfoAbout = "https://github.com/$Source" }
+        foreach ($v in $values.Keys) { New-ItemProperty -Path $key -Name $v -Value $values[$v] -Force | Out-Null }
+        foreach ($v in 'NoModify', 'NoRepair') { New-ItemProperty -Path $key -Name $v -Value 1 -PropertyType DWord -Force | Out-Null }
+    } catch {
+        Write-Host "Couldn't add it to the list of apps ($($_.Exception.Message)). Starting anyway."
+    }
+}
+
+# Was this started by a FocusFilter.exe from before it had a window? The new one takes over.
+function Test-OldLauncher {
+    if ($env:FOCUSFILTER_UI -or -not $HandedOver) { return $false }
+    $id = $PID
+    try {
+        foreach ($i in 1..3) {
+            $id = (Get-CimInstance Win32_Process -Filter "ProcessId=$id").ParentProcessId
+            if ((Get-Process -Id $id).Name -like 'FocusFilter*') { return $true }
+        }
+    } catch { }
+    return $false
+}
+
 try {
     if ([Environment]::OSVersion.Version.Build -lt 19041) {
         throw 'focusfilter needs Windows 10 version 2004 or newer.'
@@ -410,7 +445,12 @@ try {
     Install-Libraries
     if (-not $Here -and -not $SetupOnly -and $Repo.TrimEnd('\') -eq $App.TrimEnd('\')) { Remove-OldCopies }   # before the note is changed
     if (-not $Here) { Add-DesktopShortcut }
+    if (-not $Here -and $Repo.TrimEnd('\') -eq $App.TrimEnd('\')) { Add-WindowsEntry }
     if ($SetupOnly) { exit 0 }
+    if ($RunArgs -notcontains '--help' -and (Test-OldLauncher)) {
+        Start-Process (Join-Path $App 'FocusFilter.exe')
+        exit 0
+    }
     Set-Location $Repo
     $code = 1
     try { & $Py run.py @RunArgs; $code = $LASTEXITCODE } catch { Write-Host $_.Exception.Message }

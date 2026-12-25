@@ -46,7 +46,7 @@ import cv2
 import numpy as np
 import torch
 
-from common import (DATA_DIR, MODEL_PATH, PREP_VERSION, PREV_MODEL_PATH, AdGate, TimedGate, BlackOverlay,
+from common import (DATA_DIR, MODEL_PATH, PREP_VERSION, PREV_MODEL_PATH, AdGate, AppWindow, TimedGate, BlackOverlay,
                     latest_version,
                     Capturer, Embedder, FreezeCheck, Hotkeys, Muter, find_video_rect, load_target,
                     make_head, minimize_own_console, overlap, touches, window_at)
@@ -60,8 +60,8 @@ LOCK_SECONDS = 15.0    # after F9, ignore the model this long
 PROBE_SETTLE_S = 0.5   # after a move/resize, wait this long before locating the video
 RECHECK_S = 4.0        # while watching, check this often that the video is still where we think
 PROBE_FRAMES = 8       # captures (~1 s) used to locate the video
-FS_CONTROLS_PX = 90    # fullscreen: bottom strip left uncovered (player controls)
-CONTROLS_FRAC = 0.12   # windowed: bottom share of the video left uncovered (controls)
+FS_CONTROLS_PX = 90    # fullscreen: bottom strip that opens up for the mouse (player controls)
+CONTROLS_FRAC = 0.12   # windowed: the same, as a share of the video's height
 SPIKE_HI = 0.1         # spike checker: during play, anything above this is "ad-like"
 DIP_LO = 0.9           # dip checker: inside a break, anything below this is "game-like"
 REC_EVERY_S = 0.5      # F10 recording: save a GAME frame this often
@@ -143,6 +143,8 @@ def main():
                     help="share of the decision from audio (0 = video only)")
     args = ap.parse_args()
 
+    ui = AppWindow()
+    ui.say("loading")
     ck = None
     # newest versioned model first, then model.pt, then the previous one
     for path in [args.model] if args.model else [
@@ -515,6 +517,13 @@ def main():
         print(f"[{time.strftime('%H:%M:%S')}] Watching: {target.name}", flush=True)
         apply("back, same ad break")
 
+    def state():
+        """For the app window."""
+        return ("paused" if st["paused"] else "browser" if not target.hwnd else
+                "looking" if not target.located else "hidden" if st["idle"] else
+                "frozen" if st["frozen"] else "ad" if st["shown"] else
+                "watching" if st["armed"] else "waiting")
+
     def tick():
         now = time.time()
         try:
@@ -524,6 +533,7 @@ def main():
             if msg != st.get("last_err"):
                 print(f"[{time.strftime('%H:%M:%S')}] error (continuing): {msg[:200]}")
                 st["last_err"] = msg
+        ui.say(state())
         # schedule from when this check STARTED, so slow checks don't add up
         poll = IDLE_POLL_MS if st["idle"] and st["probe"] is None else POLL_MS
         root.after(max(1, poll - int((time.time() - now) * 1000)), tick)
@@ -534,8 +544,10 @@ def main():
             st["mute_at"] = now
             if muter.keep():
                 print(f"[{time.strftime('%H:%M:%S')}] sound was back on during the break: muted again")
-        for k in hk.poll():
-            if k == "f8":
+        for k in hk.poll() + ui.poll():
+            if k == "quit":
+                root.quit()
+            elif k == "f8":
                 st["paused"] = not st["paused"]
                 print(f"[{time.strftime('%H:%M:%S')}] {'PAUSED' if st['paused'] else 'RESUMED'}")
                 if st["paused"]:
@@ -584,11 +596,10 @@ def main():
         if reg != st["region"]:
             st["region"] = reg
             cap.set_region(reg)
-            ov = dict(reg)
-            # leave the player's control bar reachable (fullscreen toggle etc.)
-            strip = FS_CONTROLS_PX if target.is_fullscreen() else                 max(40, int(reg["height"] * CONTROLS_FRAC))
-            ov["height"] = max(50, reg["height"] - strip)
-            overlay.move(ov)
+            # keep the player's control bar reachable (fullscreen toggle etc.)
+            overlay.strip = FS_CONTROLS_PX if target.is_fullscreen() else \
+                max(40, int(reg["height"] * CONTROLS_FRAC))
+            overlay.move(dict(reg))
 
         if not target.on_screen(reg, overlay.hwnd()):
             if st["idle"]:
@@ -691,7 +702,7 @@ def main():
     coming = paintings.fetch_in_background()
     if coming:
         print(f"Fetching {coming} paintings for the ad breaks in the background.")
-    restore_console = minimize_own_console()
+    restore_console = minimize_own_console() if not ui.on else lambda: None
     root.after(POLL_MS, tick)
     try:
         root.mainloop()

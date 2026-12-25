@@ -442,6 +442,17 @@ def _root_at(x, y):
     return u.GetAncestor(u.WindowFromPoint(_POINT(x, y)), 2)  # GA_ROOT
 
 
+OURS = set()  # FocusFilter's own window: hidden from the capture, so it may lie over the video
+
+
+def _page_at(x, y, overlay_hwnd=None):
+    """The window at a screen point, looking through the overlay and our own window."""
+    root = _root_at(x, y)
+    if root and (root == overlay_hwnd or root in OURS):
+        root = _below(root, x, y)
+    return root
+
+
 BROWSERS = {"firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "opera.exe",
             "vivaldi.exe", "chromium.exe", "librewolf.exe", "waterfox.exe", "zen.exe", "arc.exe"}
 
@@ -465,7 +476,7 @@ def _below(hwnd, x, y):
     u, r = ctypes.windll.user32, _RECT()
     h = u.GetWindow(hwnd, 2)  # GW_HWNDNEXT
     while h:
-        if (u.IsWindowVisible(h) and not u.IsIconic(h) and not _cloaked(h)
+        if (h not in OURS and u.IsWindowVisible(h) and not u.IsIconic(h) and not _cloaked(h)
                 and not u.GetWindowLongW(h, -20) & 0x20  # click-through
                 and u.GetWindowRect(h, ctypes.byref(r))
                 and r.left <= x < r.right and r.top <= y < r.bottom):
@@ -566,10 +577,7 @@ class BrowserTarget:
             if w == self.hwnd or not cr:
                 continue
             x, y = cr[0] + cr[2] // 2, cr[1] + cr[3] // 2
-            root = _root_at(x, y)
-            if overlay_hwnd and root == overlay_hwnd:
-                root = _below(overlay_hwnd, x, y)
-            if root == w:
+            if _page_at(x, y, overlay_hwnd) == w:
                 self._attach(w)
                 return True
         return False
@@ -625,10 +633,7 @@ class BrowserTarget:
         if not self.hwnd:
             return False
         x, y = (region["left"] + region["width"] // 2, region["top"] + region["height"] // 2)
-        root = _root_at(x, y)
-        if overlay_hwnd and root == overlay_hwnd:
-            root = _below(overlay_hwnd, x, y)
-        return root == self.hwnd
+        return _page_at(x, y, overlay_hwnd) == self.hwnd
 
     def hidden_cells(self, cl, overlay_hwnd=None, nx=32, ny=20):
         """Grid (ny x nx) over the browser page: True where another window covers it."""
@@ -637,10 +642,7 @@ class BrowserTarget:
             for i in range(nx):
                 x = cl["left"] + int((i + 0.5) * cl["width"] / nx)
                 y = cl["top"] + int((j + 0.5) * cl["height"] / ny)
-                root = _root_at(x, y)
-                if overlay_hwnd and root == overlay_hwnd:
-                    root = _below(overlay_hwnd, x, y)
-                out[j, i] = root != self.hwnd
+                out[j, i] = _page_at(x, y, overlay_hwnd) != self.hwnd
         return out
 
     def forget_video(self):
@@ -724,6 +726,44 @@ def minimize_own_console():
         return lambda: None
     u.ShowWindow(ctypes.c_void_p(hwnd), 7)  # SW_SHOWMINNOACTIVE
     return lambda: u.ShowWindow(ctypes.c_void_p(hwnd), 4)  # SW_SHOWNOACTIVATE
+
+
+class AppWindow:
+    """The window of FocusFilter.exe, when it started us (launcher/FocusFilter.cs). It
+    reads our "@ui <state>" lines; its buttons arrive as named events. If it is gone,
+    however that happened, poll() says "quit", so the sound never stays off."""
+
+    def __init__(self):
+        k, pid = ctypes.windll.kernel32, os.environ.get("FOCUSFILTER_UI", "")
+        self.on, self.last, self.events = pid.isdigit(), None, {}
+        if not self.on:
+            return
+        k.OpenProcess.restype = k.OpenEventW.restype = ctypes.c_void_p
+        SYNCHRONIZE = 0x100000
+        self.process = k.OpenProcess(SYNCHRONIZE, False, int(pid))
+        for name in ("pause", "wrong", "quit"):
+            self.events[name] = k.OpenEventW(SYNCHRONIZE, False, f"Local\\FocusFilter-{pid}-{name}")
+        hwnd = os.environ.get("FOCUSFILTER_UI_HWND", "")
+        if hwnd.isdigit():
+            OURS.add(int(hwnd))
+
+    def say(self, state):
+        if self.on and state != self.last:
+            self.last = state
+            print("@ui " + state, flush=True)
+
+    def poll(self):
+        """Buttons pressed since the last call, as hotkey names or "quit"."""
+        if not self.on:
+            return []
+
+        def hit(h):
+            return bool(h) and ctypes.windll.kernel32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0
+        out = [key for name, key in (("pause", "f8"), ("wrong", "f9"), ("quit", "quit"))
+               if hit(self.events[name])]
+        if not self.process or hit(self.process):
+            out.append("quit")
+        return out
 
 
 class FreezeCheck:
@@ -889,11 +929,14 @@ class BlackOverlay:
         self.deck, self.img, self.meta, self.photo = paintings.Deck(), None, None, None
         self.pic = tk.Label(self.win, bg="black", bd=0)
         self.pic.place(relx=0.5, rely=0.5, anchor="center")
-        # small status line at the bottom (the overlay is invisible to the
+        # title, story and keys at the bottom (the overlay is invisible to the
         # capture, so nothing here ever reaches the model)
-        self.caption = tk.Label(self.win, text="", bg="black", fg="#8a8a8a",
-                                font=("Segoe UI", 10), justify="center", pady=4)
-        self.caption.place(relx=0.5, rely=1.0, anchor="s")
+        self.caption = tk.Frame(self.win, bg="black")
+        self.lines = [tk.Label(self.caption, bg="black", fg=c, justify="center", bd=0, pady=1)
+                      for c in ("#d8d8d8", "#b0b0b0", "#7c7c7c")]
+        self.caption.place(relx=0.5, rely=1.0, y=-6, anchor="s")
+        self.title, self.strip, self.open, self.left_at = "", 0, False, 0.0
+        self.shown, self.timer = False, None
         self.region = region
         self.move(region)
         # Never withdrawn: Tk recreates the native window on withdraw/deiconify,
@@ -917,22 +960,61 @@ class BlackOverlay:
                           f"+{region['left']}+{region['top']}")
         if changed and self.img is not None:
             self._fit()
+        if self.open:
+            self._cut(True)
+
+    # The overlay covers the whole video, but the player's own buttons (full screen,
+    # exit) sit at the bottom edge. With the mouse there, that strip opens up; clicks
+    # go through the overlay anyway.
+    def _cut(self, open_):
+        g, u = ctypes.windll.gdi32, ctypes.windll.user32
+        g.CreateRectRgn.restype = ctypes.c_void_p
+        rgn = None
+        if open_:
+            rgn = ctypes.c_void_p(g.CreateRectRgn(0, 0, self.region["width"],
+                                                  max(1, self.region["height"] - self.strip)))
+        u.SetWindowRgn(ctypes.c_void_p(self.hwnd()), rgn, True)  # Windows owns rgn now
+        self.open = open_
+
+    def mouse_at(self, x, y, now):
+        """Open or close the strip for the mouse being at a screen point."""
+        r = self.region
+        there = (r["left"] <= x < r["left"] + r["width"]
+                 and r["top"] + r["height"] - self.strip <= y < r["top"] + r["height"])
+        if there:
+            self.left_at = now
+        want = self.shown and (there or self.open and now - self.left_at < 0.8)
+        if want != self.open:
+            self._cut(want)
+
+    def _watch_mouse(self):
+        p = _POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(p)):
+            self.mouse_at(p.x, p.y, time.time())
+        self.timer = self.win.after(60, self._watch_mouse) if self.shown else None
 
     def _fit(self):
         """Scale the current painting to fit the overlay (letterboxed in black)."""
         from PIL import Image, ImageTk
-        # title, note, keys; in a small window the note loses sentences from the end
-        self.caption.configure(wraplength=max(100, int(self.region["width"] * 0.9)))
+        # in a small window the text is smaller and the note loses sentences from the end
+        wide, big = max(100, int(self.region["width"] * 0.9)), self.region["height"] >= 600
+        for label, font in zip(self.lines, (("Segoe UI Semibold", 16 if big else 12),
+                                            ("Segoe UI", 13 if big else 10), ("Segoe UI", 10 if big else 8))):
+            label.configure(font=font, wraplength=wide)
         note = re.split(r"(?<=[.!?]) (?=[A-Z\"])", (self.meta or {}).get("note") or "")
         while True:
-            self.caption.configure(text="\n".join(
-                x for x in (self.title, " ".join(note), "Ad break, muted   ·   F9 if wrong   ·   F8 pause") if x))
+            for label, text in zip(self.lines, (self.title, " ".join(note), "Ad break, sound off   ·   "
+                                                "F9 if wrong   ·   F8 pause   ·   " + ("mouse to the bottom edge: video buttons" if big else "video buttons: bottom edge"))):
+                label.pack_forget()
+                label.configure(text=text)
+                if text:
+                    label.pack()
             self.caption.update_idletasks()
             text_h = self.caption.winfo_reqheight()
             if not note or text_h <= 0.35 * self.region["height"]:
                 break
             note.pop()
-        W, H = self.region["width"], self.region["height"] - text_h - 8
+        W, H = self.region["width"], self.region["height"] - text_h - 14
         if self.img is None or W < 10 or H < 10:
             self.pic.configure(image="")
             return
@@ -941,7 +1023,7 @@ class BlackOverlay:
                              Image.LANCZOS)
         self.photo = ImageTk.PhotoImage(im)      # keep a reference or Tk drops it
         self.pic.configure(image=self.photo)
-        self.pic.place(relx=0.5, rely=0.5, y=-text_h // 2, anchor="center")
+        self.pic.place(relx=0.5, rely=0.5, y=-(text_h + 6) // 2, anchor="center")
 
     def _new_painting(self):
         try:
@@ -966,9 +1048,15 @@ class BlackOverlay:
         self.win.attributes("-topmost", True)
         self.win.lift()
         self.win.update()
+        self.shown = True
+        if self.timer is None:
+            self._watch_mouse()
 
     def hide(self):
+        self.shown = False
         self.win.attributes("-alpha", 0.0)
+        if self.open:
+            self._cut(False)
         self.win.update()
 
     def self_test(self, cap):

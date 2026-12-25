@@ -60,7 +60,7 @@ def _launchers(p):
     out = []
     try:
         for q in p.parents():
-            if q.name().lower() == "focusfilter.exe":
+            if q.name().lower().startswith("focusfilter"):  # also "FocusFilter (1).exe"
                 out.append(q)
                 continue
             if q.name().lower() not in ("cmd.exe", "powershell.exe", "pwsh.exe"):
