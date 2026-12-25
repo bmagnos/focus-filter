@@ -368,12 +368,12 @@ class TimedGate:
     (pulling down is capped harder so an obvious break isn't delayed). A clear
     0.99 still blacks out at once; a borderline 0.88 two minutes after the last
     break is pulled under the threshold; mid-break dips are pulled up.
-    Real Super Bowl XLII (broadcasts/sb42.json, 8 Hz, game time only):
+    Real 2008 TV broadcast (broadcasts/tv_2008.json, 8 Hz, game time only):
       plain AdGate:  ads covered 91.8%, game blacked 15.4%, false blackouts 105
       this:          ads covered 97.2%, game blacked 10.2%, false blackouts 50
     and a clear break (video+audio ~1.0) still blacks out within 1 s. A harder
     down cap (4.5) gives 26 false blackouts but delays such breaks ~3 s; the
-    old veto version could too. `python eval_timing.py` (needs broadcasts/sb42.npz)."""
+    old veto version could too. `python eval_timing.py` (needs broadcasts/tv_2008.npz)."""
 
     def __init__(self, gate, tracker=None, weight=1.5, down=2.0, up=4.5):
         self.g = gate

@@ -1,9 +1,9 @@
-"""Break-timing evaluation on a verified real broadcast (broadcasts/sb42.json + sb42.npz from breaks.py score).
+"""Break-timing evaluation on a verified real broadcast (broadcasts/tv_2008.json + tv_2008.npz from breaks.py score).
 None = plain AdGate, {} = TimedGate defaults; "your case" = a live log where a clear break should black out at once."""
 import json, sys, numpy as np
 sys.path.insert(0, ".")
 from common import AdGate, TimedGate
-L = json.load(open("broadcasts/sb42.json")); d = np.load("broadcasts/sb42.npz")
+L = json.load(open("broadcasts/tv_2008.json")); d = np.load("broadcasts/tv_2008.npz")
 pv = np.nan_to_num(d["pv"]); S, E = L["start"], L["end"]
 truth = np.zeros(len(pv), bool)
 for a, b in L["breaks"]: truth[a:b] = True

@@ -2,7 +2,7 @@
 # Format:  <game|ad>  <how many results>  <search query, or a playlist/channel/video URL>
 #
 # Variety matters more than volume: different networks (CBS, FOX, NBC, ESPN,
-# Amazon), day/night, college vs. NFL, different seasons. Add or remove lines
+# Amazon), day/night, different leagues and seasons. Add or remove lines
 # freely; finished videos are skipped on re-runs.
 #
 # Default total: roughly 150 games x 250 frames + ~1,000 ad videos/compilations.
@@ -33,7 +33,7 @@ ad 15 tv commercials compilation
 # Off: recorded breaks include game footage around the ads (wrong labels)
 # ad 10 commercials during nfl games
 # ad 10 commercial break nfl broadcast
-# Single spots, by category (what actually airs during football)
+# Single spots, by category (what actually airs during live broadcasts)
 ad 40 car commercial 2025
 ad 40 truck commercial
 ad 40 beer commercial

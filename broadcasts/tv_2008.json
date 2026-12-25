@@ -1,5 +1,5 @@
 {
- "file": "sb42_2008_wvbt.mp4",
+ "file": "tv_2008.mp4",
  "duration": 13789,
  "start": 1613,
  "end": 13505,
@@ -107,5 +107,5 @@
    13465
   ]
  ],
- "notes": "Verified by eye from overview + short-candidate sheets. Pregame cut (<26:53), halftime 108:30-124:00 excluded (studio+ads mixed), postgame from 225:05 cut. Dropped 30-45 s candidates = in-game network promos, history montages, dark crowd shots. Boundaries from the model, ~\u00b15-10 s."
+ "notes": "Verified by eye from overview + short-candidate sheets. Studio segments excluded: before 26:53, 108:30-124:00 and after 225:05. Dropped 30-45 s candidates = in-game network promos, history montages, dark crowd shots. Boundaries from the model, ~\u00b15-10 s."
 }

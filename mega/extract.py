@@ -1,7 +1,7 @@
 """
 Pull many frames out of the local game/ad videos, for mega/sweep.py.
 
-    python mega/extract.py --local-games DIR --local-ads DIR [--broadcast broadcasts/sb42.json]
+    python mega/extract.py --local-games DIR --local-ads DIR [--broadcast broadcasts/tv_2008.json]
 
 One game frame a second and 2.5 ad frames a second: ~200,000 in all, about an hour on
 the laptop. (--every 5 or more reads only keyframes: minutes, but far fewer.) Frames go to data_mega/ in the same layout as data/ (labels.csv,
@@ -31,7 +31,7 @@ DROP = {"yt_game_local_Super_Bow_8756752d": [(5000, 5121)]}
 
 def segments_of(j):
     """[(start, end, label)] from a broadcasts/*.json: breaks are ads, the rest game,
-    minus the excluded parts (halftime show...)."""
+    minus the excluded parts (studio segments...)."""
     cuts = sorted([(a, b, "ad") for a, b in j["breaks"]] + [(a, b, "skip") for a, b in j.get("exclude", [])])
     out, at = [], j["start"]
     for a, b, lab in cuts:

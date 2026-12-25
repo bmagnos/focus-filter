@@ -39,7 +39,7 @@ are only for retraining (the training footage isn't included). They need your ow
 python collect.py
 ```
 
-This pulls the football games and commercials listed in `sources.txt`.
+This pulls the videos and commercials listed in `sources.txt`.
 It doesn't download whole videos. It jumps to random timestamps in each
 stream and grabs single frames, so a 3-hour game costs a few MB.
 About 12 videos are processed in parallel.
@@ -96,7 +96,7 @@ How it decides:
 - **Break timing**: a model of how long play stretches and commercial breaks
   usually last. It is extra evidence that nudges the scores, never a veto:
   an obvious ad still blacks out within about a second. On a real broadcast
-  (Super Bowl XLII) it cut false blackouts from 105 to 50 and raised ads
+  (2008) it cut false blackouts from 105 to 50 and raised ads
   covered from 92% to 97% (`python eval_timing.py`). Turn it off with
   `--no-timing`.
 

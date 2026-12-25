@@ -41,7 +41,7 @@ function Add-DesktopShortcut {
         $s.TargetPath = $exe
         $s.WorkingDirectory = $Repo
         $s.IconLocation = "$exe,0"
-        $s.Description = 'Football ad blocker'
+        $s.Description = 'Blocks commercials in live streams'
         $s.Save()
         [IO.File]::WriteAllText($note, $exe)
         Write-Host 'Put a FocusFilter shortcut on the desktop.'

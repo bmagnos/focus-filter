@@ -70,7 +70,7 @@ RULES = {
         "channels": {
             "UCDVYQ4Zhbm3S2dlz7P1GBDg",  # NFL
             "UC60q_WUDde_NK-ze3frvtiA",  # SEC
-            "UCzRWWsFjqHk1an4OnVPsl9g",  # ESPN College Football
+            "UCzRWWsFjqHk1an4OnVPsl9g",  # ESPN College
             "UC0hy7TcR1gGD8nQBqrF2FaA",  # ACC Digital Network
             "UCLnfOCTbfqMy_3ah8OmTHEQ",  # Big 12 Conference
         },

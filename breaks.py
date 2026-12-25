@@ -126,7 +126,7 @@ def sheet(path, t0, t1, out, step=2.0, cols=8):
 
 def trim(name):
     """(start_s, end_s) of the game itself, from broadcasts/NAME.trim.json.
-    Pregame/postgame shows are cut off: they are not game and not commercials."""
+    Studio shows before and after are cut off: they are not game and not commercials."""
     f = os.path.join(BDIR, f"{name}.trim.json")
     if not os.path.exists(f):
         return 0, None

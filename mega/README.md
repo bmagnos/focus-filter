@@ -42,7 +42,7 @@ The run can only learn from the variety it is given: 24 games and about 180 ad v
 More games (other networks, seasons, night/snow) help more than a longer run. Put them in
 the games folder (official uploads with the commercials cut out), then:
 
-    python mega/extract.py --local-games DIR --local-ads DIR --broadcast broadcasts/sb42.json
+    python mega/extract.py --local-games DIR --local-ads DIR --broadcast broadcasts/tv_2008.json
 
 Known limits: the same commercial can appear in two ad compilations, so ad scores are a
 little optimistic; the real broadcast is one 2008 game. Sound (`audio.py`) trains in
