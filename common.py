@@ -831,7 +831,12 @@ def load_target(forget=False):
                 info = json.load(f)
         except ValueError:
             pass  # damaged file: find the video again
-    return BrowserTarget(info if isinstance(info, dict) and info.get("rel") else {})
+    try:  # anything odd in it: find the video again
+        x, y, w, h = (float(v) for v in info["rel"])
+        ok = -0.5 < x < 1 and -0.5 < y < 1 and 0 < w <= 2 and 0 < h <= 2 and isinstance(info.get("hwnd", 0), int)
+    except (TypeError, ValueError, KeyError):
+        ok = False
+    return BrowserTarget(info if ok else {})
 
 
 def wait_for_video():

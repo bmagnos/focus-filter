@@ -115,16 +115,27 @@ class Deck:
     def next(self):
         """(image, its entry), or (None, None) if there are no pictures yet."""
         from PIL import Image
-        have = [m for m in self.items if path_of(m)]
-        if not have:
-            return None, None
-        fresh = [m for m in have if m["file"] not in self.shown]
-        if not fresh:
-            self.shown.clear()
-            fresh = have
-        m = random.choice(fresh)
-        self.shown.add(m["file"])
-        return Image.open(path_of(m)).convert("RGB"), m
+        for _ in range(5):
+            have = [m for m in self.items if path_of(m)]
+            if not have:
+                break
+            fresh = [m for m in have if m["file"] not in self.shown]
+            if not fresh:
+                self.shown.clear()
+                fresh = have
+            m = random.choice(fresh)
+            self.shown.add(m["file"])
+            path = path_of(m)
+            try:
+                with Image.open(path) as im:
+                    return im.convert("RGB"), m
+            except (OSError, ValueError):  # damaged file
+                if m.get("url"):
+                    try:
+                        os.remove(path)  # it's fetched again at the next start
+                    except OSError:
+                        pass
+        return None, None
 
 
 if __name__ == "__main__":

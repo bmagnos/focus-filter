@@ -7,6 +7,10 @@
 # script installs or updates that same copy and hands over to it. No connection: it starts
 # what is there.
 #
+# Damage is repaired on the way: FocusFilter.exe replaces a cut-off copy of this script,
+# this script replaces app files that are missing or don't have the right content, and if
+# the program can't start, Python and the libraries are installed again.
+#
 # Needs nothing installed and no admin rights (except the one Microsoft installer
 # noted below). Everything goes in %USERPROFILE%\.focusfilter: delete that
 # folder to undo it. Kept out of the repo folder so paths stay short and OneDrive
@@ -79,21 +83,30 @@ function Update-App {
     Remove-Item (Join-Path $App 'FocusFilter.exe.old') -Force -ErrorAction SilentlyContinue   # from the last update
     $old = $null
     if (Test-Path -LiteralPath $listFile) {
-        try { $old = [IO.File]::ReadAllText($listFile) | ConvertFrom-Json } catch { }   # damaged: check every file
+        try { $old = [IO.File]::ReadAllText($listFile) | ConvertFrom-Json } catch { }
+        # damaged list: treat it as a new install, which checks every file
+        if ($old -and -not ("$($old.version)" -match '^[0-9a-f]{40}$' -and $old.files -and
+                            -not ($old.files | Where-Object { -not $_.path -or "$($_.sha)" -notmatch '^[0-9a-f]{40}$' }))) { $old = $null }
     }
+    # left behind by an update that was cut off
+    Get-ChildItem $Base -Directory -Filter 'update-*' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^update-(\d+)$' -and -not (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue) } |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
     $refs = Get-Web "https://github.com/$Source/info/refs?service=git-upload-pack"
     if ($refs -notmatch "([0-9a-f]{40}) refs/heads/$([regex]::Escape($Branch))\n") { throw 'no version found on GitHub' }
     $new = $Matches[1]
     if ($old -and $old.version -eq $new) {
-        $lost = @($old.files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $App $_.path)) })
-        if (-not $lost) { Write-Host "focusfilter is up to date ($($new.Substring(0, 7)))."; return $false }
+        $files = @($old.files)
+        $bad = @($files | Where-Object { -not (Test-SameFile (Join-Path $App $_.path) $_.sha) })
+        if (-not $bad) { Write-Host "focusfilter is up to date ($($new.Substring(0, 7)))."; return $false }
+        Write-Host "Repairing $($bad.Count) missing or damaged files..."
+    } else {
+        if ($old) { Write-Host "Updating focusfilter: $($old.version.Substring(0, 7)) -> $($new.Substring(0, 7))..." }
+        else { Write-Host "Installing focusfilter $($new.Substring(0, 7)) in $App..." }
+        $tree = Get-Web "https://api.github.com/repos/$Source/git/trees/${new}?recursive=1" | ConvertFrom-Json
+        if ($tree.truncated) { throw 'the file list from GitHub is incomplete' }
+        $files = @($tree.tree | Where-Object { $_.type -eq 'blob' -and $_.path -notmatch $Skip })
     }
-    if ($old) { Write-Host "Updating focusfilter: $($old.version.Substring(0, 7)) -> $($new.Substring(0, 7))..." }
-    else { Write-Host "Installing focusfilter $($new.Substring(0, 7)) in $App..." }
-
-    $tree = Get-Web "https://api.github.com/repos/$Source/git/trees/${new}?recursive=1" | ConvertFrom-Json
-    if ($tree.truncated) { throw 'the file list from GitHub is incomplete' }
-    $files = @($tree.tree | Where-Object { $_.type -eq 'blob' -and $_.path -notmatch $Skip })
     if (-not ($files | Where-Object { $_.path -eq 'run.py' })) { throw 'the file list from GitHub is incomplete' }
     if ($files | Where-Object { $_.path -match '(^|/)\.\.(/|$)|^/|[:\\]' }) { throw 'odd file name in the update' }
 
@@ -127,11 +140,11 @@ function Update-App {
             New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
             $had = Test-Path -LiteralPath $to
             if ($had) {
-                if ($old -and -not ($was[$f.path] -and (Test-SameFile $to $was[$f.path]))) {   # edited or retrained here
+                if ($old -and -not ($was[$f.path] -and (Test-SameFile $to $was[$f.path]))) {   # edited, retrained or damaged
                     $keep = Join-Path $Base "replaced\$(Get-Date -Format yyyyMMdd-HHmmss)\$($f.path)"
                     New-Item -ItemType Directory -Force (Split-Path $keep) | Out-Null
                     Copy-Item -LiteralPath $to $keep
-                    Write-Host "Your own version of $($f.path) was kept as $keep"
+                    Write-Host "$($f.path) had been changed. That version was kept as $keep"
                 }
                 Remove-Item -LiteralPath "$to.old" -Force -ErrorAction SilentlyContinue
                 Move-Item -LiteralPath $to "$to.old" -Force
@@ -161,48 +174,9 @@ function Update-App {
     return $true
 }
 
-# Made (or pointed to the installed copy) whenever the installer runs. Starting from the
-# shortcut itself doesn't bring back one the user deleted. Never a reason not to start.
-function Add-DesktopShortcut {
-    try {
-        $exe = Join-Path $Repo 'FocusFilter.exe'
-        $note = Join-Path $Base 'shortcut.txt'
-        if (-not (Test-Path -LiteralPath $exe)) { return }
-        if (-not $Installed -and (Test-Path -LiteralPath $note) -and ([IO.File]::ReadAllText($note) -eq $exe)) { return }
-        $desktop = if ($env:FOCUSFILTER_DESKTOP) { $env:FOCUSFILTER_DESKTOP } else { [Environment]::GetFolderPath('Desktop') }  # finds a OneDrive desktop too
-        $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop 'FocusFilter.lnk'))
-        $s.TargetPath = $exe
-        $s.WorkingDirectory = $Repo
-        $s.IconLocation = "$exe,0"
-        $s.Description = 'Blocks commercials in live streams'
-        $s.Save()
-        [IO.File]::WriteAllText($note, $exe)
-        Write-Host 'Put a FocusFilter shortcut on the desktop.'
-    } catch {
-        Write-Host "Couldn't make the desktop shortcut ($($_.Exception.Message)). Starting anyway."
-    }
-}
-
-try {
-    if ([Environment]::OSVersion.Version.Build -lt 19041) {
-        throw 'focusfilter needs Windows 10 version 2004 or newer.'
-    }
-    if (-not $Here -and -not $HandedOver) {
-        $inApp = $Repo.TrimEnd('\') -eq $App.TrimEnd('\')
-        $changed = $false
-        try {
-            $changed = Update-App
-        } catch {
-            Write-Host "Couldn't check for updates ($($_.Exception.Message)). Starting the version that's here."
-        }
-        # go on with the installed copy's own, possibly newer, script
-        $next = Join-Path $App 'start.ps1'
-        if ((Test-Path -LiteralPath (Join-Path $App 'installed.json')) -and ($changed -or -not $inApp)) {
-            $flag = if ($inApp) { '--updated' } else { '--installed' }
-            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $next $flag @PassArgs
-            exit $LASTEXITCODE
-        }
-    }
+# Python and the libraries, if they aren't there yet or not the right ones.
+# -Again: they are, but don't work, so get everything new.
+function Install-Libraries([switch]$Again) {
     # hash of the text with LF line ends: a ZIP and a git clone differ only in those
     $text = [IO.File]::ReadAllText($Reqs).Replace("`r`n", "`n")
     $sha = [Security.Cryptography.SHA256]::Create()
@@ -210,15 +184,16 @@ try {
     $have = if (Test-Path $Marker) { (Get-Content $Marker -Raw).Trim() } else { '' }
     # an interrupted reinstall by an older version can leave the marker but not the libraries
     $gone = @('av', 'cv2', 'mss', 'numpy', 'psutil', 'torch' | Where-Object { -not (Test-Path (Join-Path $Venv "Lib\site-packages\$_\__init__.py")) })
-    if ($have -ne $want -or $gone -or -not (Test-Path $Py)) {
+    if ($Again -or $have -ne $want -or $gone -or -not (Test-Path $Py)) {
         # updating: a running copy has the old libraries open, so stop it first
         if (Test-Path $Py) {
-            & $Py (Join-Path $Repo 'replace_old.py')
+            try { & $Py (Join-Path $Repo 'replace_old.py') } catch { $global:LASTEXITCODE = 1 }   # Python itself is broken
             if ($LASTEXITCODE -eq 3) { throw 'An older focusfilter is still running. Close its window and try again.' }
         }
         if (Test-Path $Marker) { Remove-Item $Marker }   # if this gets interrupted, it must start over
         Write-Host 'First-time setup: downloads Python and the libraries (a few hundred MB). Only happens once.'
         New-Item -ItemType Directory -Force $Base | Out-Null
+        if ($Again) { Remove-Downloads }
 
         if (-not (Test-Path (Join-Path $env:SystemRoot 'System32\mfplat.dll'))) {   # Windows "N" editions
             throw 'This Windows edition has no media features. Add them under Settings > Apps > Optional features > "Media Feature Pack", restart, and start focusfilter again.'
@@ -227,6 +202,11 @@ try {
         # 1. uv: one small program that fetches Python and the libraries
         $uvDir = Join-Path $Base "uv-$UvVer"
         $uv = Join-Path $uvDir 'uv.exe'
+        if (Test-Path $uv) {   # cut off while unpacking, or damaged?
+            $works = $false
+            try { $works = "$(& $uv --version)" -match [regex]::Escape($UvVer) } catch { }
+            if (-not $works) { Remove-Item $uvDir -Recurse -Force }
+        }
         if (-not (Test-Path $uv)) {
             Write-Host '[1/4] Getting the installer (uv)...'
             $zip = Join-Path $Base 'uv.zip'
@@ -277,14 +257,114 @@ try {
         Invoke-Checked 'Cleaning up' { & $uv cache clean --quiet }
         Write-Host 'Setup done.'
     }
+}
+
+# Whatever a repair must not reuse
+function Remove-Downloads {
+    foreach ($d in 'python', 'cache', "uv-$UvVer") {
+        $p = Join-Path $Base $d
+        if (Test-Path $p) { Remove-Item $p -Recurse -Force }
+    }
+    # the image model: its name ends with the start of its SHA-256
+    $hub = if ($env:TORCH_HOME) { $env:TORCH_HOME } else { Join-Path $env:USERPROFILE '.cache\torch' }
+    foreach ($f in @(Get-ChildItem (Join-Path $hub 'hub\checkpoints\mobilenet_v3_*.pth') -ErrorAction SilentlyContinue)) {
+        if ($f.BaseName -match '-([0-9a-f]{8})$' -and
+            (Get-FileHash $f.FullName -Algorithm SHA256).Hash.Substring(0, 8) -ne $Matches[1]) { Remove-Item $f.FullName -Force }
+    }
+}
+
+function Test-Setup {
+    $ErrorActionPreference = 'Continue'   # messages on stderr are no reason to stop
+    try { & $Py (Join-Path $Repo 'check_setup.py') *> $null; return $LASTEXITCODE -eq 0 } catch { return $false }
+}
+
+# An older download that can't update itself (it made the shortcut before): give it this
+# script, so starting it by accident doesn't bring the old version back.
+function Update-OldDownload {
+    try {
+        $note = Join-Path $Base 'shortcut.txt'
+        if (-not (Test-Path -LiteralPath $note)) { return }
+        $dir = Split-Path ([IO.File]::ReadAllText($note).Trim())
+        $script = Join-Path $dir 'start.ps1'
+        if ($dir.TrimEnd('\') -eq $App.TrimEnd('\') -or (Test-Path -LiteralPath (Join-Path $dir '.git')) -or
+            -not (Test-Path -LiteralPath $script)) { return }
+        $t = [IO.File]::ReadAllText($script)
+        if ($t -match 'Sets up focusfilter on a plain Windows laptop' -and $t -notmatch 'installed\.json') {
+            Copy-Item -LiteralPath (Join-Path $App 'start.ps1') $script -Force
+            Write-Host "The older copy in $dir now starts this version too."
+        }
+    } catch { }
+}
+
+# Made (or pointed to the installed copy) whenever the installer runs. Starting from the
+# shortcut itself doesn't bring back one the user deleted. Never a reason not to start.
+function Add-DesktopShortcut {
+    try {
+        $exe = Join-Path $Repo 'FocusFilter.exe'
+        $note = Join-Path $Base 'shortcut.txt'
+        if (-not (Test-Path -LiteralPath $exe)) { return }
+        if (-not $Installed -and (Test-Path -LiteralPath $note) -and ([IO.File]::ReadAllText($note) -eq $exe)) { return }
+        $desktop = if ($env:FOCUSFILTER_DESKTOP) { $env:FOCUSFILTER_DESKTOP } else { [Environment]::GetFolderPath('Desktop') }  # finds a OneDrive desktop too
+        $s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $desktop 'FocusFilter.lnk'))
+        $s.TargetPath = $exe
+        $s.WorkingDirectory = $Repo
+        $s.IconLocation = "$exe,0"
+        $s.Description = 'Blocks commercials in live streams'
+        $s.Save()
+        [IO.File]::WriteAllText($note, $exe)
+        Write-Host 'Put a FocusFilter shortcut on the desktop.'
+    } catch {
+        Write-Host "Couldn't make the desktop shortcut ($($_.Exception.Message)). Starting anyway."
+    }
+}
+
+try {
+    if ([Environment]::OSVersion.Version.Build -lt 19041) {
+        throw 'focusfilter needs Windows 10 version 2004 or newer.'
+    }
+    if (-not $Here -and -not $HandedOver) {
+        $inApp = $Repo.TrimEnd('\') -eq $App.TrimEnd('\')
+        $changed = $false
+        # two starts at once: the second waits for the first one's update
+        $lock = New-Object Threading.Mutex($false, 'Local\FocusFilterUpdate')
+        $mine = $false
+        try {
+            try { $mine = $lock.WaitOne(120000) } catch [Threading.AbandonedMutexException] { $mine = $true }
+            if (-not $mine) { throw 'another update is still running' }
+            $changed = Update-App
+        } catch {
+            Write-Host "Couldn't check for updates ($($_.Exception.Message)). Starting the version that's here."
+        } finally {
+            if ($mine) { $lock.ReleaseMutex() }
+            $lock.Dispose()
+        }
+        # go on with the installed copy's own, possibly newer, script
+        $next = Join-Path $App 'start.ps1'
+        if ((Test-Path -LiteralPath (Join-Path $App 'installed.json')) -and ($changed -or -not $inApp)) {
+            $flag = if ($inApp) { '--updated' } else { '--installed' }
+            & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $next $flag @PassArgs
+            exit $LASTEXITCODE
+        }
+    }
+    Install-Libraries
+    if ($Installed) { Update-OldDownload }   # before the note is changed
     if (-not $Here) { Add-DesktopShortcut }
     if ($SetupOnly) { exit 0 }
     Set-Location $Repo
-    & $Py run.py @RunArgs
-    exit $LASTEXITCODE
+    $code = 1
+    try { & $Py run.py @RunArgs; $code = $LASTEXITCODE } catch { Write-Host $_.Exception.Message }
+    if ($code -eq 1 -and -not (Test-Setup)) {
+        Write-Host 'The installation is damaged. Installing Python and the libraries again...'
+        [void](Get-Web "https://github.com/$Source/info/refs?service=git-upload-pack")   # no connection: keep what is there
+        Install-Libraries -Again
+        & $Py run.py @RunArgs
+        $code = $LASTEXITCODE
+    }
+    exit $code
 } catch {
     Write-Host ''
     Write-Host "Problem: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host 'Check the internet connection and start focusfilter again; it picks up where it stopped.'
     exit 1
 }
+# end of start.ps1
