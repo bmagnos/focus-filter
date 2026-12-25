@@ -1,0 +1,59 @@
+# What collect.py pulls from YouTube.
+# Format:  <game|ad>  <how many results>  <search query, or a playlist/channel/video URL>
+#
+# Variety matters more than volume: different networks (CBS, FOX, NBC, ESPN,
+# Amazon), day/night, college vs. NFL, different seasons. Add or remove lines
+# freely; finished videos are skipped on re-runs.
+#
+# Default total: roughly 150 games x 250 frames + ~1,000 ad videos/compilations.
+
+# ---------------- GAME (broadcast footage, no commercials) ----------------
+game 30 nfl full game
+game 20 nfl full game 2025
+game 20 nfl full game 2024
+game 15 nfl full game 2023
+game 15 nfl condensed game
+game 15 sunday night football full game
+game 15 monday night football full game
+game 10 thursday night football full game
+game 15 college football full game
+game 10 sec football full game
+game 10 big ten football full game
+game 10 nfl playoff full game
+game 10 super bowl full game
+
+# ---------------- AD (TV commercials) ----------------
+# Compilations are the cheapest data: one search result = dozens of spots.
+ad 20 super bowl commercials compilation
+ad 15 all super bowl commercials 2025
+ad 15 all super bowl commercials 2024
+ad 15 all super bowl commercials 2023
+ad 10 all super bowl commercials 2022
+ad 15 tv commercials compilation
+# Off: recorded breaks include game footage around the ads (wrong labels)
+# ad 10 commercials during nfl games
+# ad 10 commercial break nfl broadcast
+# Single spots, by category (what actually airs during football)
+ad 40 car commercial 2025
+ad 40 truck commercial
+ad 40 beer commercial
+ad 40 insurance commercial
+ad 40 fast food commercial
+ad 30 pizza commercial
+ad 40 sports betting commercial
+ad 30 phone carrier commercial
+ad 30 pharmaceutical commercial
+ad 30 credit card commercial
+ad 30 streaming service commercial
+ad 25 soda commercial
+ad 25 retail store commercial
+ad 20 home improvement commercial
+ad 25 movie trailer tv spot
+ad 20 network tv show promo
+ad 20 video game tv commercial
+
+# Internet Archive (ia:<archive.org search query>), ads only; works when YouTube
+# blocks. Skews older; titles that may mix in show/game footage are filtered out.
+ad 30 ia:title:(commercial OR commercials) AND year:[2005 TO 2026]
+ad 20 ia:title:"super bowl" AND title:(commercial OR commercials OR ad OR ads)
+ad 20 ia:subject:"tv commercials" AND year:[2000 TO 2026]

@@ -1,0 +1,11 @@
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.jpg binary
+*.pt binary
+mega/go.sh text eol=lf
+mega/requirements-mega.txt text eol=lf
+*.exe binary
+*.ico binary
+*.npz binary
+*.npy binary
+*.png binary

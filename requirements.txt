@@ -1,0 +1,4 @@
+# Everything, including training and data collection.
+-r requirements-run.txt
+requests
+yt-dlp

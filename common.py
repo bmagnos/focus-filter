@@ -1,0 +1,933 @@
+"""
+Shared pieces: finding the browser and its video, capture, the image model,
+the black overlay (hidden from screen capture), mute control, hotkeys.
+Live use is Windows only; the model and training parts also import on Linux
+(mega/ trains on a rented GPU machine).
+"""
+import ctypes
+import json
+import os
+import queue
+import time
+
+import cv2
+import numpy as np
+
+WINDOWS = hasattr(ctypes, "windll")
+if WINDOWS:
+    import tkinter as tk
+
+    import mss
+    # Real pixels everywhere, so Tk coordinates match the screen capture.
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        ctypes.windll.user32.SetProcessDPIAware()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(HERE, "data")
+MODEL_PATH = os.path.join(HERE, "model.pt")
+PREV_MODEL_PATH = os.path.join(HERE, "model_prev.pt")  # last good model (fallback)
+REGION_PATH = os.path.join(HERE, "region.json")
+
+SAVE_WIDTH = 320    # frames are stored/processed at this width
+IMG_SIZE = 224      # model input size
+PREP_VERSION = 3    # bump when normalize_frame changes (invalidates feature caches)
+BOTTLENECK = (192, 108)  # every frame is reduced to this before the model (16:9)
+EMB_DIM = 960       # MobileNetV3-Large pooled feature size
+
+
+# --------------------------------------------------------------- capture ---
+class Capturer:
+    def __init__(self, region):
+        self.region = region
+        self.sct = mss.mss()
+        self.h = max(1, round(SAVE_WIDTH * region["height"] / region["width"]))
+
+    def set_region(self, region):
+        self.region = region
+        self.h = max(1, round(SAVE_WIDTH * region["height"] / region["width"]))
+
+    def grab(self):
+        """Returns a small BGR frame (SAVE_WIDTH wide)."""
+        img = np.array(self.sct.grab(self.region))[:, :, :3]
+        return cv2.resize(img, (SAVE_WIDTH, self.h), interpolation=cv2.INTER_AREA)
+
+
+# ------------------------------------------------------------ versioning ---
+MODELS_DIR = os.path.join(HERE, "models")
+
+
+def latest_version(kind):
+    """Path of the highest-numbered models/<kind>_vN.pt, or None."""
+    import re
+    if not os.path.isdir(MODELS_DIR):
+        return None
+    best = max(((int(m.group(1)), f) for f in os.listdir(MODELS_DIR)
+                if (m := re.fullmatch(rf"{kind}_v(\d+)\.pt", f))), default=None)
+    return os.path.join(MODELS_DIR, best[1]) if best else None
+
+
+def save_versioned(src_path, kind):
+    """Keep every trained model: copy `src_path` to models/<kind>_v<N>.pt with the
+    next free N, and return that path. (model.pt / audio_model.pt stay the
+    "current" copies run.py loads.)"""
+    import re
+    import shutil
+    os.makedirs(MODELS_DIR, exist_ok=True)
+    nums = [int(m.group(1)) for f in os.listdir(MODELS_DIR)
+            if (m := re.fullmatch(rf"{kind}_v(\d+)\.pt", f))]
+    dst = os.path.join(MODELS_DIR, f"{kind}_v{max(nums, default=0) + 1}.pt")
+    shutil.copyfile(src_path, dst)
+    return dst
+
+
+# ------------------------------------------------------------ cpu limits ---
+def limit_cpu(share=2 / 3):
+    """For batch jobs (train/mine/replay/audio): below-normal priority on only
+    `share` of the cores (the upper ones), so the PC and a running run.py
+    (normal priority) stay smooth."""
+    total = os.cpu_count() or 2
+    if not WINDOWS:
+        return total  # a training machine: use all of it
+    n = max(1, int(total * share))
+    k = ctypes.windll.kernel32
+    h = k.GetCurrentProcess()
+    # below-normal: a live run.py (normal priority) always wins; idle was too
+    # slow. Handle must be passed pointer-sized (64-bit).
+    k.SetPriorityClass(ctypes.c_void_p(h), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+    k.SetProcessAffinityMask(ctypes.c_void_p(h),
+                             ctypes.c_size_t(((1 << n) - 1) << (total - n)))
+    cv2.setNumThreads(n)
+    os.environ["FOCUSFILTER_THREADS"] = str(n)  # read by Embedder
+    return n
+
+
+# ------------------------------------------------------------ field shots ---
+OFF_FIELD = 0.15  # below this much turf-green, a game frame is an "off-field" shot
+
+
+def field_fraction(bgr):
+    """Share of the frame that looks like turf (green). Off-field game shots
+    (crowd, sideline, bench, interviews) score low; the model finds those
+    hardest because they look more like commercials."""
+    hsv = cv2.cvtColor(cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA),
+                       cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    return float(((h >= 30) & (h <= 90) & (s >= 60) & (v >= 40)).mean())
+
+
+# --------------------------------------------------------- normalization ---
+def normalize_frame(bgr):
+    """Make every source look alike before the model sees it, so it can't tell
+    ads from games by framing: trim black letterbox/pillarbox bars (4:3 ads,
+    a sloppily dragged capture box), then center-crop to 16:9. Used for
+    training frames AND live captures, so both get identical treatment."""
+    h, w = bgr.shape[:2]
+    lit = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) > 24
+    rows = np.flatnonzero(lit.mean(1) > 0.02)   # rows with real content
+    cols = np.flatnonzero(lit.mean(0) > 0.02)
+    if len(rows) and len(cols):
+        y0, y1 = min(rows[0], int(h * 0.3)), max(rows[-1] + 1, int(h * 0.7))
+        x0, x1 = min(cols[0], int(w * 0.3)), max(cols[-1] + 1, int(w * 0.7))
+        bgr = bgr[y0:y1, x0:x1]   # never trims more than 30% per side (dark scenes)
+        h, w = bgr.shape[:2]
+    target = 16 / 9
+    if w / h > target:
+        cw = int(round(h * target))
+        x = (w - cw) // 2
+        bgr = bgr[:, x:x + cw]
+    else:
+        ch = int(round(w / target))
+        y = (h - ch) // 2
+        bgr = bgr[y:y + ch]
+    # Sharpness bottleneck: squeeze every frame to the same low resolution, so a
+    # crisp 1080p game and a soft 480p ad end up with equal detail and the model
+    # can't use sharpness to tell which source a frame came from.
+    return cv2.resize(bgr, BOTTLENECK, interpolation=cv2.INTER_AREA)
+
+
+# ----------------------------------------------------------------- model ---
+BACKBONES = {  # torchvision name -> pretrained weights
+    "mobilenet_v3_large": "IMAGENET1K_V2",  # the original, frozen in video_v1-v3
+    "efficientnet_b0": "IMAGENET1K_V1",
+    "efficientnet_b2": "IMAGENET1K_V1",
+    "convnext_tiny": "IMAGENET1K_V1",
+}
+
+
+def build_backbone(name="mobilenet_v3_large", pretrained=True):
+    """Image -> feature vector network (the classifier layer removed)."""
+    import torch
+    import torchvision.models as tvm
+    m = tvm.get_model(name, weights=BACKBONES[name] if pretrained else None)
+    norm = [m.classifier[0]] if name.startswith("convnext") else []
+    return torch.nn.Sequential(m.features, m.avgpool, *norm, torch.nn.Flatten())
+
+
+class Embedder:
+    """Image model used as a feature extractor. Plain Embedder() is the frozen
+    pretrained MobileNetV3-Large; Embedder(checkpoint) uses the checkpoint's own
+    fine-tuned network if it has one (models trained by mega/)."""
+
+    def __init__(self, ck=None):
+        import torch
+        self.torch = torch
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if self.device == "cpu":
+            torch.set_num_threads(int(os.environ.get("FOCUSFILTER_THREADS", 0))
+                                  or os.cpu_count() or 4)
+        if ck and "net" in ck:
+            self.net = build_backbone(ck["backbone"], pretrained=False)
+            self.net.load_state_dict(ck["net"])  # stored as half precision
+        else:
+            self.net = build_backbone()
+        self.net = self.net.eval().to(self.device)
+        self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+        self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+    def _prep(self, bgr):
+        rgb = cv2.cvtColor(normalize_frame(bgr), cv2.COLOR_BGR2RGB)
+        x = cv2.resize(rgb, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+        x = (x.astype(np.float32) / 255.0 - self.mean) / self.std
+        return x.transpose(2, 0, 1)
+
+    def embed(self, frames):
+        with self.torch.inference_mode():
+            t = self.torch.from_numpy(np.stack([self._prep(f) for f in frames]))
+            return self.net(t.to(self.device)).cpu().numpy()
+
+
+def make_head(dim=EMB_DIM):
+    """Small classifier on top of the frozen features. Outputs a logit (ad)."""
+    import torch.nn as nn
+    return nn.Sequential(
+        nn.Dropout(0.3), nn.Linear(dim, 256), nn.ReLU(),
+        nn.Dropout(0.3), nn.Linear(256, 1))
+
+
+# ------------------------------------------------------------- decisions ---
+class AdGate:
+    """Turns noisy per-frame ad probabilities into stable on/off decisions.
+
+    - averages the predictions from the last `window_s` SECONDS (by timestamp,
+      so a slow PC checking fewer times per second doesn't stretch it out)
+    - hysteresis: blacks out at avg >= on, restores only at avg <= off
+    - dwell times: stays blacked out >= min_ad_s and shown >= min_game_s
+      after any switch, so a few odd frames can't make it flicker
+    Shared by run.py (live) and replay.py (offline test), so what replay
+    measures is exactly what run.py does."""
+
+    def __init__(self, on=0.85, off=0.35, window_s=3.0, min_ad_s=10.0, min_game_s=6.0,
+                 fast_after_s=90.0, fast_min=0.9):
+        import collections
+        self.on, self.off, self.window_s = on, off, window_s
+        self.min_ad_s, self.min_game_s = min_ad_s, min_game_s
+        # fast path: after a long stretch of game, a half-window of uniformly
+        # confident ad scores is enough (~50% faster blackout)
+        self.fast_after_s, self.fast_min = fast_after_s, fast_min
+        self.probs = collections.deque()  # (time, prob)
+        self.fprobs = collections.deque()  # (time, fast-path prob)
+        self.started = None  # time of the first sample since the last reset
+        self.ad, self.since, self.lock_until = False, -1e9, 0.0
+
+    @property
+    def avg(self):
+        return float(np.mean([p for _, p in self.probs])) if self.probs else 0.0
+
+    def update(self, p, now, fast_p=None):
+        """Feed one prediction. Returns True if the state flipped. fast_p (default p)
+        is what the fast path looks at: run.py passes the video score there, so
+        audio's slower reaction can't hold back a clear-cut blackout."""
+        self.probs.append((now, p))
+        self.fprobs.append((now, p if fast_p is None else fast_p))
+        while self.probs[0][0] < now - self.window_s:
+            self.probs.popleft()
+        while self.fprobs[0][0] < now - self.window_s:
+            self.fprobs.popleft()
+        if self.started is None:
+            self.started = now
+        if now < self.lock_until:
+            return False
+        held = now - self.since
+        half = self.window_s / 2
+        if (not self.ad and held >= self.fast_after_s and now - self.started >= half * 0.9
+                and all(q >= self.fast_min for t, q in self.fprobs if t >= now - half)):
+            self.ad, self.since = True, now
+            return True
+        # otherwise need a (nearly) full window of evidence before deciding
+        if now - self.started < self.window_s * 0.9:
+            return False
+        if not self.ad and self.avg >= self.on and held >= self.min_game_s:
+            self.ad, self.since = True, now
+            return True
+        if self.ad and self.avg <= self.off and held >= self.min_ad_s:
+            self.ad, self.since = False, now
+            return True
+        return False
+
+    def force(self, ad, now, lock_s=0.0):
+        """Manual override (F9 / pause): set the state and ignore the model a while."""
+        self.ad, self.since, self.lock_until = ad, now, now + lock_s
+        self.probs.clear()
+        self.fprobs.clear()
+        self.started = None
+
+
+class BreakTracker:
+    """Timing-aware alternative to AdGate: a hidden semi-Markov model that tracks,
+    once a second, P(state, seconds since the last switch) for state in {game, ad}.
+
+    - Switch chances depend on elapsed time ("hazard"): a break is unlikely 1 min
+      into play but likely after ~10-15 min; play is very likely back after
+      ~2-3 min of ads. Durations are log-normal (median, spread), fit from
+      labeled broadcasts (fit_durations) or the defaults below.
+    - Each second's averaged score is evidence, tempered by `temp` because
+      neighbouring seconds aren't independent.
+    - decision: ad when P(ad) >= on (enter) / stays until P(ad) <= off.
+    """
+
+    def __init__(self, game_med=480.0, game_sd=0.6, ad_med=150.0, ad_sd=0.35,
+                 temp=0.5, on=0.5, off=0.5, max_game=2400, max_ad=600):
+        self.temp, self.on, self.off = temp, on, off
+        self.h = {0: self._hazard(game_med, game_sd, max_game),
+                  1: self._hazard(ad_med, ad_sd, max_ad)}
+        # alpha[s][d]: P(state s, d seconds in it); start: game, unknown elapsed time
+        g = np.ones(max_game) / max_game
+        self.alpha = {0: g * 0.95, 1: np.ones(max_ad) / max_ad * 0.05}
+        self.ad = False
+        self.p_ad = float(self.alpha[1].sum())
+        self._acc, self._sec = [], None
+
+    @staticmethod
+    def _hazard(median, sd, n):
+        """Discrete-time hazard h(d) = P(switch at d | lasted d) for a log-normal duration."""
+        from math import erf, log, sqrt
+        d = np.arange(n + 1, dtype=np.float64) + 0.5
+        cdf = np.array([0.5 * (1 + erf((log(x) - log(median)) / (sd * sqrt(2)))) for x in d])
+        surv = 1 - cdf[:-1]
+        h = (cdf[1:] - cdf[:-1]) / np.maximum(surv, 1e-9)
+        h = np.clip(h, 1e-6, 0.5)
+        h[-1] = 0.5  # don't stay forever at the cap
+        return h
+
+    def _step(self, p):
+        """One second of evidence p (mean ad prob over that second)."""
+        p = min(max(p, 1e-3), 1 - 1e-3)
+        llr = self.temp * np.clip(np.log(p / (1 - p)), -6, 6)  # log L(ad)/L(game)
+        a0, a1 = self.alpha[0], self.alpha[1]
+        sw0, sw1 = float((a0 * self.h[0]).sum()), float((a1 * self.h[1]).sum())
+        n0, n1 = np.empty_like(a0), np.empty_like(a1)
+        n0[1:], n0[0] = a0[:-1] * (1 - self.h[0][:-1]), sw1      # stay in game / ad->game
+        n0[-1] += a0[-1] * (1 - self.h[0][-1])
+        n1[1:], n1[0] = a1[:-1] * (1 - self.h[1][:-1]), sw0      # stay in ad / game->ad
+        n1[-1] += a1[-1] * (1 - self.h[1][-1])
+        n1 *= np.exp(llr / 2)
+        n0 *= np.exp(-llr / 2)
+        z = n0.sum() + n1.sum()
+        self.alpha = {0: n0 / z, 1: n1 / z}
+        self.p_ad = float(self.alpha[1].sum())
+
+    def update(self, p, now):
+        """Feed a prediction (any rate). Returns True if the decision flipped.
+        Evidence is averaged per whole second, then the model steps."""
+        sec = int(now)
+        if self._sec is None:
+            self._sec = sec
+        if sec != self._sec:
+            if self._acc:
+                for _ in range(min(sec - self._sec, 5)):  # catch up after a stall
+                    self._step(float(np.mean(self._acc)))
+            self._acc, self._sec = [], sec
+        self._acc.append(p)
+        was = self.ad
+        if not self.ad and self.p_ad >= self.on:
+            self.ad = True
+        elif self.ad and self.p_ad <= self.off:
+            self.ad = False
+        return self.ad != was
+
+    @property
+    def avg(self):  # for status lines (same name as AdGate)
+        return self.p_ad
+
+    def force(self, ad, now, lock_s=0.0):
+        """F9/F8: snap to a known state with the clock reset."""
+        s = 1 if ad else 0
+        self.alpha = {0: np.zeros_like(self.alpha[0]), 1: np.zeros_like(self.alpha[1])}
+        self.alpha[s][0] = 1.0
+        self.ad, self.p_ad = bool(ad), float(s)
+        self._acc, self._sec = [], int(now)
+
+
+class TimedGate:
+    """AdGate + break timing as ADDITIONAL EVIDENCE (never a veto or override).
+    BreakTracker (semi-Markov, log-normal play/break durations) gives P(ad) from
+    timing plus recent history; its log-odds times `weight`, clipped to
+    [-down, +up], are added to every score's log-odds before AdGate sees it
+    (pulling down is capped harder so an obvious break isn't delayed). A clear
+    0.99 still blacks out at once; a borderline 0.88 two minutes after the last
+    break is pulled under the threshold; mid-break dips are pulled up.
+    Real Super Bowl XLII (broadcasts/sb42.json, 8 Hz, game time only):
+      plain AdGate:  ads covered 91.8%, game blacked 15.4%, false blackouts 105
+      this:          ads covered 97.2%, game blacked 10.2%, false blackouts 50
+    and a clear break (video+audio ~1.0) still blacks out within 1 s. A harder
+    down cap (4.5) gives 26 false blackouts but delays such breaks ~3 s; the
+    old veto version could too. `python eval_timing.py` (needs broadcasts/sb42.npz)."""
+
+    def __init__(self, gate, tracker=None, weight=1.5, down=2.0, up=4.5):
+        self.g = gate
+        self.bt = tracker or BreakTracker(temp=0.3)
+        self.weight, self.down, self.up = weight, down, up
+
+    @property
+    def ad(self):
+        return self.g.ad
+
+    @property
+    def avg(self):
+        return self.g.avg
+
+    def adjust(self, p):
+        """Score with the timing evidence added (log-odds)."""
+        if p is None:
+            return None
+        q = min(max(self.bt.p_ad, 1e-4), 1 - 1e-4)
+        off = float(np.clip(self.weight * np.log(q / (1 - q)), -self.down, self.up))
+        p = min(max(p, 1e-3), 1 - 1e-3)
+        return float(1 / (1 + np.exp(-(np.log(p / (1 - p)) + off))))
+
+    def update(self, p, now, fast_p=None):
+        self.bt.update(p, now)                 # tracker sees the raw score
+        return self.g.update(self.adjust(p), now, fast_p=self.adjust(fast_p))
+
+    def force(self, ad, now, lock_s=0.0):
+        self.g.force(ad, now, lock_s)
+        self.bt.force(ad, now)
+
+
+def fit_durations(segments):
+    """Log-normal (median, spread) from a list of durations in seconds."""
+    x = np.log(np.asarray(segments, np.float64))
+    return float(np.exp(x.mean())), float(max(x.std(), 0.1))
+
+
+# ---------------------------------------------------------- browser window ---
+class _RECT(ctypes.Structure):
+    _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def _win_text(hwnd):
+    buf = ctypes.create_unicode_buffer(512)
+    ctypes.windll.user32.GetWindowTextW(hwnd, buf, 512)
+    return buf.value
+
+
+def _win_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _root_at(x, y):
+    u = ctypes.windll.user32
+    return u.GetAncestor(u.WindowFromPoint(_POINT(x, y)), 2)  # GA_ROOT
+
+
+BROWSERS = {"firefox.exe", "chrome.exe", "msedge.exe", "brave.exe", "opera.exe",
+            "vivaldi.exe", "chromium.exe", "librewolf.exe", "waterfox.exe", "zen.exe", "arc.exe"}
+
+
+def _exe_name(hwnd):
+    """Program a window belongs to, e.g. "firefox.exe" ("" if unknown)."""
+    k, pid = ctypes.windll.kernel32, ctypes.c_ulong()
+    ctypes.windll.user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+    k.OpenProcess.restype = ctypes.c_void_p
+    ph = k.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not ph:
+        return ""
+    buf, n = ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+    ok = k.QueryFullProcessImageNameW(ctypes.c_void_p(ph), 0, buf, ctypes.byref(n))
+    k.CloseHandle(ctypes.c_void_p(ph))
+    return os.path.basename(buf.value).lower() if ok else ""
+
+
+def _below(hwnd, x, y):
+    """The first visible window under `hwnd` at a screen point."""
+    u, r = ctypes.windll.user32, _RECT()
+    h = u.GetWindow(hwnd, 2)  # GW_HWNDNEXT
+    while h:
+        if (u.IsWindowVisible(h) and not u.IsIconic(h) and not _cloaked(h)
+                and not u.GetWindowLongW(h, -20) & 0x20  # click-through
+                and u.GetWindowRect(h, ctypes.byref(r))
+                and r.left <= x < r.right and r.top <= y < r.bottom):
+            return h
+        h = u.GetWindow(h, 2)
+    return None
+
+
+def is_browser(hwnd):
+    """By program, not window class: Electron apps (Discord, VS Code...)
+    use the same window class as Chrome."""
+    return bool(hwnd) and _exe_name(hwnd) in BROWSERS
+
+
+def _cloaked(hwnd):
+    """True for windows Windows hides itself (other virtual desktop, suspended app)."""
+    v = ctypes.c_int(0)
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(hwnd), 14, ctypes.byref(v), 4)
+    return bool(v.value)
+
+
+def browser_windows():
+    """Open browser windows, topmost first (minimized ones left out)."""
+    u, found = ctypes.windll.user32, []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def cb(hwnd, _):
+        if (u.IsWindowVisible(hwnd) and not u.IsIconic(hwnd) and _win_text(hwnd)
+                and not _cloaked(hwnd) and is_browser(hwnd)):
+            cr = _client_rect(hwnd)
+            if cr and cr[2] >= 200 and cr[3] >= 150:  # skip tiny popups
+                found.append(hwnd)
+        return True
+    u.EnumWindows(cb, 0)
+    return found
+
+
+def _client_rect(hwnd):
+    u, r, p = ctypes.windll.user32, _RECT(), _POINT(0, 0)
+    if not u.GetClientRect(hwnd, ctypes.byref(r)) or not u.ClientToScreen(hwnd, ctypes.byref(p)):
+        return None
+    return p.x, p.y, r.right, r.bottom
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", _RECT),
+                ("rcWork", _RECT), ("dwFlags", ctypes.c_ulong)]
+
+
+def _monitor_rect(hwnd):
+    """(left, top, width, height) of the monitor the window is on."""
+    u = ctypes.windll.user32
+    u.MonitorFromWindow.restype = ctypes.c_void_p
+    mon = u.MonitorFromWindow(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not mon or not u.GetMonitorInfoW(ctypes.c_void_p(mon), ctypes.byref(mi)):
+        return None
+    r = mi.rcMonitor
+    return r.left, r.top, r.right - r.left, r.bottom - r.top
+
+
+class BrowserTarget:
+    """The video area, remembered relative to the browser window (Firefox,
+    Chrome, Edge...) so the capture box and overlay follow the window when it
+    moves or resizes. Only ever attaches to an open browser window; with none
+    open, hwnd is None, region() is None and run.py sits idle."""
+
+    def __init__(self, info):
+        self.info = info
+        self.known = {info["hwnd"]: info["rel"]} if info.get("hwnd") and info.get("rel") else {}
+        self.hwnd, self._looked = None, -1e9
+        self.refresh()
+
+    def refresh(self, every_s=1.0):
+        """Keep the current window while it exists; otherwise look for an open
+        browser (at most once per every_s). True if it attached to a new one."""
+        u = ctypes.windll.user32
+        if self.hwnd and u.IsWindow(self.hwnd):
+            return False
+        self.hwnd = None
+        if time.time() - self._looked < every_s:
+            return False
+        self._looked = time.time()
+        self._attach(self._find())
+        return self.hwnd is not None
+
+    def _attach(self, hwnd):
+        # another window: where its video was if it's been watched before, else unknown
+        self.info["rel"] = self.known.get(hwnd)
+        self.hwnd = hwnd
+
+    def switch_to_visible(self, overlay_hwnd=None):
+        """Our window isn't showing: attach to another browser window that is on
+        screen, if there is one. True if it switched."""
+        for w in browser_windows():
+            cr = _client_rect(w)
+            if w == self.hwnd or not cr:
+                continue
+            x, y = cr[0] + cr[2] // 2, cr[1] + cr[3] // 2
+            root = _root_at(x, y)
+            if overlay_hwnd and root == overlay_hwnd:
+                root = _below(overlay_hwnd, x, y)
+            if root == w:
+                self._attach(w)
+                return True
+        return False
+
+    @property
+    def located(self):
+        """Do we know where the video is in this window? (fullscreen: everywhere)"""
+        return self.info.get("rel") is not None or self.is_fullscreen()
+
+    def try_next(self):
+        """No video found here: move on to the next open browser window."""
+        wins = sorted(browser_windows())  # fixed order, so every window gets a turn
+        if wins:
+            later = [w for w in wins if self.hwnd is not None and w > self.hwnd]
+            self._attach((later or wins)[0])
+
+    def _find(self):
+        u = ctypes.windll.user32
+        h = self.info.get("hwnd")
+        if h and u.IsWindow(h) and is_browser(h):
+            return h
+        # browser restarted: the same kind of browser first, then any, topmost first
+        wins = browser_windows()
+        same = [w for w in wins if _win_class(w) == self.info.get("cls")]
+        return (same or wins or [None])[0]
+
+    @property
+    def name(self):
+        return _win_text(self.hwnd) if self.hwnd else "no browser open"
+
+    def region(self):
+        """Current capture box, or None if the browser is minimized/closed."""
+        u = ctypes.windll.user32
+        if not self.hwnd or not u.IsWindow(self.hwnd) or u.IsIconic(self.hwnd):
+            return None
+        cr = _client_rect(self.hwnd)
+        if not cr or cr[2] < 50 or cr[3] < 50:
+            return None
+        # Fullscreen (F11 or the player's fullscreen button): the browser fills
+        # its monitor and the video fills the browser, so watch the whole thing.
+        mon = _monitor_rect(self.hwnd)
+        if mon and all(abs(a - b) <= 2 for a, b in zip(cr, mon)):
+            return {"left": mon[0], "top": mon[1], "width": mon[2], "height": mon[3]}
+        if self.info.get("rel") is None:  # video not found yet: the whole page
+            return {"left": cr[0], "top": cr[1], "width": cr[2], "height": cr[3]}
+        fx, fy, fw, fh = self.info["rel"]
+        return {"left": cr[0] + round(fx * cr[2]), "top": cr[1] + round(fy * cr[3]),
+                "width": max(50, round(fw * cr[2])), "height": max(50, round(fh * cr[3]))}
+
+    def on_screen(self, region, overlay_hwnd=None):
+        """True if the middle of the video is really visible: False when another
+        app or the desktop is there (the overlay itself is looked through)."""
+        if not self.hwnd:
+            return False
+        x, y = (region["left"] + region["width"] // 2, region["top"] + region["height"] // 2)
+        root = _root_at(x, y)
+        if overlay_hwnd and root == overlay_hwnd:
+            root = _below(overlay_hwnd, x, y)
+        return root == self.hwnd
+
+    def client(self):
+        """The browser's content area on screen (mss dict), or None."""
+        if not self.hwnd or ctypes.windll.user32.IsIconic(self.hwnd):
+            return None
+        cr = _client_rect(self.hwnd)
+        if not cr or cr[2] < 50 or cr[3] < 50:
+            return None
+        return {"left": cr[0], "top": cr[1], "width": cr[2], "height": cr[3]}
+
+    def is_fullscreen(self):
+        cr, mon = _client_rect(self.hwnd) if self.hwnd else None, _monitor_rect(self.hwnd)
+        return bool(cr and mon and all(abs(a - b) <= 2 for a, b in zip(cr, mon)))
+
+    def adopt(self, video, client):
+        """Remember a newly found video box (screen coords) relative to the window."""
+        self.info["rel"] = [(video["left"] - client["left"]) / client["width"],
+                            (video["top"] - client["top"]) / client["height"],
+                            video["width"] / client["width"], video["height"] / client["height"]]
+        self.known[self.hwnd] = self.info["rel"]
+        self.info["abs"] = video
+        self.info.update(hwnd=self.hwnd, cls=_win_class(self.hwnd), title=_win_text(self.hwnd))
+        with open(REGION_PATH, "w") as f:
+            json.dump(self.info, f, indent=2)
+
+
+def overlap(a, b):
+    """(intersection / union, share of b inside a) of two boxes (mss dicts)."""
+    w = min(a["left"] + a["width"], b["left"] + b["width"]) - max(a["left"], b["left"])
+    h = min(a["top"] + a["height"], b["top"] + b["height"]) - max(a["top"], b["top"])
+    inter = max(0, w) * max(0, h)
+    aa, bb = a["width"] * a["height"], b["width"] * b["height"]
+    return inter / (aa + bb - inter), inter / bb
+
+
+def find_video_rect(frames, min_frac=0.08):
+    """Given ~1 s of small grayscale captures of the whole browser area, return
+    (x, y, w, h) of the biggest area that's changing (the playing video), in the
+    frames' pixel coordinates, or None if nothing clearly moves (paused, static)."""
+    if len(frames) < 2 or len({f.shape for f in frames}) != 1:
+        return None  # window changed size mid-probe: try again later
+    sd = np.stack(frames).astype(np.float32).std(axis=0)
+    mask = sd > 6
+    H, W = mask.shape
+
+    def longest_run(on):  # (start, end) of the longest run of True
+        best, start = (0, 0), None
+        for i, v in enumerate(list(on) + [False]):
+            if v and start is None:
+                start = i
+            elif not v and start is not None:
+                if i - start > best[1] - best[0]:
+                    best = (start, i)
+                start = None
+        return best
+
+    # plain numpy (OpenCV's connected components crashed live): the video is the
+    # longest band of moving columns, then the longest band of moving rows in it
+    def smooth(v):  # bridge small calm stretches inside the video
+        return np.convolve(v, np.ones(15) / 15, mode="same")
+    cols = smooth(mask.mean(0))
+    x0, x1 = longest_run(cols > 0.15 * cols.max()) if cols.max() > 0 else (0, 0)
+    if x1 - x0 < 8:
+        return None
+    rows = smooth(mask[:, x0:x1].mean(1))
+    y0, y1 = longest_run(rows > 0.15 * rows.max())
+    w, h = x1 - x0, y1 - y0
+    if h < 8:
+        return None
+    # players are 16:9 and the width is the reliable measurement (calm areas of
+    # the picture shrink the moving-rows band), so snap the height to it
+    h16 = int(round(w * 9 / 16))
+    if 0.5 * h16 <= h <= 1.15 * h16:
+        cy = (y0 + y1) / 2
+        y0 = int(round(min(max(cy - h16 / 2, 0), H - h16))) if h16 <= H else 0
+        y1, h = y0 + min(h16, H), min(h16, H)
+    area = float(mask[y0:y1, x0:x1].sum())
+    if w * h < min_frac * W * H or area < 0.25 * w * h or w < 2 * h / 3:
+        return None  # too small, too sparse, or a tall strip (chat, ticker): not a video
+    return x0, y0, w, h
+
+
+def load_target(forget=False):
+    """The browser window and video area from last time, if any. Never asks anything:
+    whatever isn't known is found by watching the screen."""
+    info = {}
+    if not forget and os.path.exists(REGION_PATH):
+        try:
+            with open(REGION_PATH) as f:
+                info = json.load(f)
+        except ValueError:
+            pass  # damaged file: find the video again
+    return BrowserTarget(info if isinstance(info, dict) and info.get("rel") else {})
+
+
+def wait_for_video():
+    """Wait until a video plays in a browser window on screen; returns its box (mss)."""
+    target, last = load_target(forget=True), None
+    with mss.mss() as sct:
+        while True:
+            target.refresh()
+            cl = target.client()
+            found = None
+            if cl and target.on_screen(cl):
+                frames = []
+                for _ in range(8):
+                    img = np.array(sct.grab(cl))[:, :, :3]
+                    img = cv2.resize(img, (320, max(1, round(cl["height"] * 320 / cl["width"]))),
+                                     interpolation=cv2.INTER_AREA)
+                    frames.append(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
+                    time.sleep(0.125)
+                r = find_video_rect(frames)
+                if r:
+                    x, y, w, h = (round(v * cl["width"] / 320) for v in r)
+                    found = {"left": cl["left"] + x, "top": cl["top"] + y, "width": w, "height": h}
+            if found and last and overlap(last, found)[0] >= 0.8:
+                return found
+            if not found:
+                time.sleep(0.5)
+                target.try_next()
+            last = found
+
+
+# --------------------------------------------------------------- overlay ---
+WDA_EXCLUDEFROMCAPTURE = 0x11  # Windows 10 2004+
+
+
+def exclude_from_capture(win):
+    """Hide a Tk window from screen capture (it stays visible on the monitor)."""
+    win.update_idletasks()
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetAncestor(win.winfo_id(), 2)  # GA_ROOT
+    return bool(user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE))
+
+
+class Paintings:
+    """Optional pictures (paintings/ with a credits.json) shown on the overlay during
+    breaks: a different one each time (shuffled deck, no repeats until all have
+    been shown). Not included in the repo; without them the overlay is black."""
+
+    def __init__(self):
+        d = os.path.join(HERE, "paintings")
+        try:
+            meta = json.load(open(os.path.join(d, "credits.json"), encoding="utf-8"))
+        except Exception:
+            meta = []
+        self.items = [m for m in meta if os.path.exists(os.path.join(d, m["file"]))]
+        self.dir, self.deck = d, []
+
+    def next(self):
+        if not self.items:
+            return None, None
+        if not self.deck:
+            import random
+            self.deck = random.sample(self.items, len(self.items))
+        m = self.deck.pop()
+        from PIL import Image
+        return Image.open(os.path.join(self.dir, m["file"])).convert("RGB"), m
+
+
+class BlackOverlay:
+    """Covers the video during breaks, in black or with a picture (see Paintings)."""
+
+    def __init__(self, root, region):
+        self.win = tk.Toplevel(root)
+        self.win.overrideredirect(True)
+        self.win.configure(bg="black")
+        self.paintings, self.img, self.meta, self.photo = Paintings(), None, None, None
+        self.pic = tk.Label(self.win, bg="black", bd=0)
+        self.pic.place(relx=0.5, rely=0.5, anchor="center")
+        # small status line at the bottom (the overlay is invisible to the
+        # capture, so nothing here ever reaches the model)
+        self.caption = tk.Label(self.win, text="", bg="black", fg="#8a8a8a",
+                                font=("Segoe UI", 10), justify="center")
+        self.caption.place(relx=0.5, rely=1.0, anchor="s")
+        self.region = region
+        self.move(region)
+        # Never withdrawn: Tk recreates the native window on withdraw/deiconify,
+        # which silently drops the exclude-from-capture flag (the model then sees
+        # black). Instead it stays mapped and toggles between invisible and black,
+        # and is click-through so it never blocks the video player's controls.
+        self.win.attributes("-topmost", True)
+        self.win.attributes("-alpha", 0.0)
+        self.win.update()
+        u = ctypes.windll.user32
+        GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_TOOLWINDOW = -20, 0x80000, 0x20, 0x80
+        h = self.hwnd()
+        u.SetWindowLongW(h, GWL_EXSTYLE, u.GetWindowLongW(h, GWL_EXSTYLE)
+                         | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW)
+        exclude_from_capture(self.win)
+
+    def move(self, region):
+        changed = (region["width"], region["height"]) != (self.region["width"], self.region["height"])
+        self.region = region
+        self.win.geometry(f"{region['width']}x{region['height']}"
+                          f"+{region['left']}+{region['top']}")
+        if changed and self.img is not None:
+            self._fit()
+
+    def _fit(self):
+        """Scale the current painting to fit the overlay (letterboxed in black)."""
+        from PIL import Image, ImageTk
+        W, H = self.region["width"], self.region["height"] - 40   # room for the caption
+        if self.img is None or W < 10 or H < 10:
+            self.pic.configure(image="")
+            return
+        s = min(W / self.img.width, H / self.img.height)
+        im = self.img.resize((max(1, int(self.img.width * s)), max(1, int(self.img.height * s))),
+                             Image.LANCZOS)
+        self.photo = ImageTk.PhotoImage(im)      # keep a reference or Tk drops it
+        self.pic.configure(image=self.photo)
+        self.pic.place(relx=0.5, rely=0.5, y=-20, anchor="center")
+
+    def _new_painting(self):
+        try:
+            self.img, self.meta = self.paintings.next()
+        except Exception:
+            self.img, self.meta = None, None
+        m = self.meta
+        art = ("  -  ".join(x for x in (m["title"], ", ".join(
+            y for y in (m["artist"], m["date"]) if y)) if x) + "   ·   ") if m else ""
+        self.caption.configure(text=f"{art}Ad break, muted   ·   F9 if wrong   ·   F8 pause")
+        try:
+            self._fit()
+        except Exception:
+            self.img = None
+            self.pic.configure(image="")
+
+    def hwnd(self):
+        return ctypes.windll.user32.GetAncestor(self.win.winfo_id(), 2)
+
+    def show(self):
+        self._new_painting()
+        self.win.attributes("-alpha", 1.0)
+        self.win.attributes("-topmost", True)
+        self.win.lift()
+        self.win.update()
+
+    def hide(self):
+        self.win.attributes("-alpha", 0.0)
+        self.win.update()
+
+    def self_test(self, cap):
+        """Check the capture still sees the video while the overlay is up."""
+        before = cap.grab()
+        self.show()
+        time.sleep(0.4)
+        self.win.update()
+        after = cap.grab()
+        self.hide()
+        if before.mean() < 10:
+            print("Note: screen is very dark right now, so the overlay test is inconclusive.")
+            return True
+        return after.mean() > 10
+
+
+# ------------------------------------------------------------------ mute ---
+class Muter:
+    """Mutes the default Windows output device; restores prior state."""
+
+    def __init__(self):
+        from ctypes import POINTER, cast
+        from comtypes import CLSCTX_ALL
+        from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+        dev = AudioUtilities.GetSpeakers()
+        try:
+            self.vol = dev.EndpointVolume  # newer pycaw
+        except AttributeError:
+            iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            self.vol = cast(iface, POINTER(IAudioEndpointVolume))
+        self.was_muted = False
+
+    def mute(self):
+        self.was_muted = bool(self.vol.GetMute())
+        self.vol.SetMute(1, None)
+
+    def unmute(self):
+        if not self.was_muted:
+            self.vol.SetMute(0, None)
+
+
+# --------------------------------------------------------------- hotkeys ---
+class Hotkeys:
+    """Global hotkeys (work while the browser has focus). poll() drains presses."""
+
+    def __init__(self, names):
+        from pynput import keyboard
+        wanted = {getattr(keyboard.Key, n): n for n in names}
+        self.q = queue.Queue()
+
+        def on_press(key):
+            if key in wanted:
+                self.q.put(wanted[key])
+
+        self.listener = keyboard.Listener(on_press=on_press)
+        self.listener.daemon = True
+        self.listener.start()
+
+    def poll(self):
+        out = []
+        while True:
+            try:
+                out.append(self.q.get_nowait())
+            except queue.Empty:
+                return out

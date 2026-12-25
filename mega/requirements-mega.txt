@@ -1,0 +1,5 @@
+# For the rented Linux GPU machine. Same torch as the laptop; PyPI's Linux build has CUDA.
+torch==2.15.0
+torchvision==0.29.2
+numpy==2.5.2
+opencv-python-headless==5.1.0.95

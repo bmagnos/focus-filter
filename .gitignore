@@ -1,0 +1,16 @@
+# Footage, corrections and features stay local: copyrighted or personal
+data/
+data_mega/
+audio_cache/
+replay_cache/
+replay_cache.npz
+broadcasts/sheets/
+mega/runs/
+focusfilter-mega.tar
+edge_cases.jpg
+# per machine or temporary
+region.json
+__pycache__/
+*.pyc
+*.tmp
+model_prev.pt
