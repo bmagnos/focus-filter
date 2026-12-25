@@ -463,12 +463,12 @@ class MainWindow : Form
     void Line(string s)
     {
         if (s.StartsWith("@ui ")) running = true;
+        try { lock (args) if (log != null) log.WriteLine(s); } catch (Exception) { }
         Post(delegate { Show(s); });
     }
 
     void Show(string s)
     {
-        try { if (log != null) log.WriteLine(s); } catch (Exception) { }
         if (s.StartsWith("Problem: ")) problem = s.Substring(9);
         if (s.StartsWith("@ui ")) { NewState(s.Substring(4).Trim()); return; }
         if (s.StartsWith("The installation is damaged")) running = false;
