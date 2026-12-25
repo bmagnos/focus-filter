@@ -14,7 +14,9 @@ from PIL import ImageTk  # noqa: F401
 from pycaw.pycaw import AudioUtilities  # noqa: F401
 
 import audio
-from common import PREP_VERSION, Embedder, Paintings, latest_version, make_head
+import paintings
+import run  # noqa: F401
+from common import PREP_VERSION, Embedder, latest_version, make_head
 
 tkinter.Tcl().eval("info patchlevel")
 path = latest_version("video")
@@ -29,7 +31,7 @@ scorer = audio.load_audio_model()
 if scorer is None:
     sys.exit("The audio model didn't load.")
 scorer(np.random.default_rng(0).normal(0, 0.05, 4 * audio.SR).astype(np.float32), 0.05)
-n = len(Paintings().items)  # optional: the overlay is black without them
+n = len(paintings.load())  # listed; the images themselves come later
 if not 0 <= p <= 1:
     sys.exit("The video model is damaged. Download the whole repo again.")
 print(f"OK: Python {sys.version.split()[0]}, torch {torch.__version__}, "
