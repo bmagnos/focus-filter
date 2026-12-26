@@ -15,3 +15,5 @@ __pycache__/
 *.pyc
 *.tmp
 model_prev.pt
+# made by packaging/build.ps1
+dist/
