@@ -707,12 +707,11 @@ def main():
         restore_console()
         if listener is not None:
             listener.close()
-        try:
-            root.destroy()
-        except tk.TclError:
-            pass
         print("Stopped; sound restored.")
 
 
 if __name__ == "__main__":
     main()
+    # Everything is closed and saved. Taking Tk apart sometimes crashed here.
+    sys.stdout.flush()
+    os._exit(0)

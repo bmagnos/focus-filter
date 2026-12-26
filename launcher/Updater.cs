@@ -24,7 +24,7 @@ public static class Updater
 {
     const string Repo = "bmagnos/focus-filter";
     const string SetupName = "FocusFilter-Setup.exe";
-    const string Silent = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS=no /RELAUNCH=1";
+    const string Silent = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /RELAUNCH=1";
     const string TempName = "FocusFilter-update-";
     const long MaxSetup = 2000L * 1024 * 1024;
     static readonly string[] Hosts = { "api.github.com", "github.com",

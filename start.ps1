@@ -571,7 +571,7 @@ function Move-ToNewApp {
                 $links[$l] = if (Test-Path -LiteralPath $l) { [IO.File]::ReadAllBytes($l) } else { $null }
             }
             Write-Host 'Installing it...'
-            $a = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS=no'   # no /RELAUNCH: the files come first
+            $a = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS'   # no /RELAUNCH: the files come first
             if ($env:FOCUSFILTER_INSTALL) { $a += " /DIR=`"$NewApp`"" }
             $p = Start-Process $setup.File $a -PassThru -WorkingDirectory $Base
             [void]$p.Handle

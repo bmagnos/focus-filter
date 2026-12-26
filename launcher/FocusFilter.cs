@@ -153,15 +153,15 @@ static class Program
         return Process.Start(info);
     }
 
-    // Stops every running copy the careful way: the sound comes back on
-    public static void StopRunning()
+    // Stops this copy's engine the careful way: the sound comes back on
+    public static void StopRunning(string folder = null)
     {
         string py = Path.Combine(Base, @"env\Scripts\python.exe");
         string stop = Path.Combine(Base, @"app\replace_old.py");
         if (!HasEngine && (FromSetup || !File.Exists(py) || !File.Exists(stop))) return;
         try
         {
-            using (var p = HasEngine ? Hidden(Engine, "--stop-others") : Hidden(py, Quote(stop))) p.WaitForExit(30000);
+            using (var p = HasEngine ? Hidden(Engine, "--stop-others " + Quote(folder ?? Path.GetDirectoryName(Engine))) : Hidden(py, Quote(stop))) p.WaitForExit(30000);
         }
         catch (Exception) { }
     }
@@ -212,6 +212,19 @@ static class Program
     static readonly string Id = "Local\\FocusFilter-" + BitConverter.ToString(
         MD5.Create().ComputeHash(Encoding.UTF8.GetBytes(Exe.ToLowerInvariant()))).Replace("-", "");
 
+    // Removing the files of the version before the setup was cut off: go on with it
+    static void FinishMoving()
+    {
+        string script = Path.Combine(Base, @"migrate\start.ps1");
+        if (!FromSetup || Quiet || !File.Exists(script)) return;
+        try
+        {
+            Hidden(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+                   "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File " + Quote(script) + " --finish").Dispose();
+        }
+        catch (Exception) { }
+    }
+
     static bool Free(Mutex m)
     {
         try { return m.WaitOne(0); }
@@ -260,6 +273,7 @@ static class Program
                 show.Set();
                 return 0;
             }
+            FinishMoving();
             Application.Run(new MainWindow(args, show, quit, one, tray));
         }
         return 0;

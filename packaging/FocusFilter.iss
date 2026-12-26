@@ -6,7 +6,7 @@
 ;                FOCUSFILTER_DESKTOP, and it refuses to run without the test variables
 ;
 ; Installs for one user, without administrator rights. A silent update is
-;   FocusFilter-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS=no /RELAUNCH=1
+;   FocusFilter-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /RELAUNCH=1
 
 #ifdef TEST
   #define AppName "FocusFilter Test"
