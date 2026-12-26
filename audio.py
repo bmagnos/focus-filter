@@ -22,6 +22,7 @@ Live capture (loopback) works even while Windows is muted; see run.py.
 import argparse
 import os
 import random
+import sys
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -32,7 +33,8 @@ SR = 16000          # analysis sample rate (mono)
 CHUNK_S = 1.0       # the model scores 1 s chunks...
 SPAN_S = 4.0        # ...and live, the last 4 s are combined (informativeness-weighted)
 N_FFT, HOP, N_MELS = 512, 160, 64
-AUDIO_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_model.pt")
+HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+AUDIO_MODEL_PATH = os.path.join(HERE, "audio_model.pt")
 VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov", ".avi")
 AUDIO_EXT = (".m4a", ".mp3", ".wav", ".opus", ".ogg", ".aac")
 
@@ -160,7 +162,7 @@ def chunk_stats(wave):
 
 
 # ----------------------------------------------------------- dataset ---
-AUDIO_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_cache")
+AUDIO_CACHE = os.path.join(HERE, "audio_cache")
 
 
 def file_data(path, label, n):
@@ -199,9 +201,10 @@ def auto_chunks():
     import csv
     import glob
     import wave as wv
+
+    from common import DATA_DIR
     out = []
-    for d in glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                    "data", "audio_auto_*")):
+    for d in glob.glob(os.path.join(DATA_DIR, "audio_auto_*")):
         p = os.path.join(d, "labels.csv")
         if not os.path.exists(p):
             continue
@@ -243,19 +246,29 @@ def load_audio_model():
     scorer(wave_span, typical_rms) -> (ad prob or None, informativeness 0..1):
     scores each 1 s chunk and averages them weighted by informativeness, so
     quiet moments and flat crowd noise count little."""
-    from common import latest_version, make_head
-    path = latest_version("audio") or AUDIO_MODEL_PATH  # newest versioned model first
-    if not os.path.exists(path):
+    from common import load_newest, make_head, model_files, onnx_session
+
+    # both -> (chunk scorer, info); version 2 = 1 s chunks (1: old 2 s model, retrain)
+    def from_onnx(p):
+        s = onnx_session(p, 1)
+        info = s.get_modelmeta().custom_metadata_map
+        return (lambda F: s.run(None, {"features": F})[0], info) if info.get("version") == "2" else None
+
+    def from_pt(p):
+        import torch
+        ck = torch.load(p, map_location="cpu")
+        if ck.get("version") != 2:
+            return None
+        head = make_head(ck["dim"])
+        head.load_state_dict(ck["head"])
+        head.eval()
+        return make_predictor(head, ck["mu"].numpy(), ck["sd"].numpy()), ck
+
+    model, path = load_newest([*model_files("audio"), AUDIO_MODEL_PATH], from_onnx, from_pt)
+    if model is None:
         return None
-    import torch
-    ck = torch.load(path, map_location="cpu")
     print(f"Audio model: {os.path.basename(path)}")
-    if ck.get("version") != 2:
-        return None  # old 2 s model: retrain with audio.py
-    head = make_head(ck["dim"])
-    head.load_state_dict(ck["head"])
-    head.eval()
-    pf = make_predictor(head, ck["mu"].numpy(), ck["sd"].numpy())
+    pf, ck = model
     keep = int(ck.get("span_chunks", 4))      # live window, picked by --tune-window
     recency = float(ck.get("recency", 1.0))
 

@@ -16,8 +16,11 @@ import threading
 import time
 from urllib.parse import quote, urlsplit
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-FOLDER = os.path.join(HERE, "paintings")
+# where the program's own files are (models, lists); _MEIPASS: inside the packaged engine
+HERE = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+# everything written while running goes here, so an update never touches it
+USER_DIR = os.environ.get("FOCUSFILTER_USER") or HERE
+FOLDER = os.path.join(USER_DIR, "paintings")
 LIST = os.path.join(HERE, "paintings.json")
 MAX_SIDE = 1600   # pixels; what is kept on disk
 PAUSE_S = 3.0     # between two downloads: easy on the museums and on the stream

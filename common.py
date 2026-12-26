@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 import paintings
+from paintings import HERE, USER_DIR
 
 WINDOWS = hasattr(ctypes, "windll")
 if WINDOWS:
@@ -27,11 +28,10 @@ if WINDOWS:
     except Exception:
         ctypes.windll.user32.SetProcessDPIAware()
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR = os.path.join(HERE, "data")
+DATA_DIR = os.path.join(USER_DIR, "data")
 MODEL_PATH = os.path.join(HERE, "model.pt")
 PREV_MODEL_PATH = os.path.join(HERE, "model_prev.pt")  # last good model (fallback)
-REGION_PATH = os.path.join(HERE, "region.json")
+REGION_PATH = os.path.join(USER_DIR, "region.json")
 
 SAVE_WIDTH = 320    # frames are stored/processed at this width
 IMG_SIZE = 224      # model input size
@@ -61,21 +61,61 @@ class Capturer:
 MODELS_DIR = os.path.join(HERE, "models")
 
 
+def model_files(kind, exts=("onnx", "pt")):
+    """models/<kind>_vN.* paths, best first: highest number, and for the same number
+    the order of `exts`. (.onnx: what the live program runs, made from the .pt by
+    tools/export_onnx.py; .pt: as trained, needs PyTorch.)"""
+    if not os.path.isdir(MODELS_DIR):
+        return []
+    found = [(-int(m.group(1)), exts.index(m.group(2)), f) for f in os.listdir(MODELS_DIR)
+             if (m := re.fullmatch(rf"{kind}_v(\d+)\.(\w+)", f)) and m.group(2) in exts]
+    return [os.path.join(MODELS_DIR, f) for _, _, f in sorted(found)]
+
+
 def latest_version(kind):
     """Path of the highest-numbered models/<kind>_vN.pt, or None."""
-    import re
-    if not os.path.isdir(MODELS_DIR):
-        return None
-    best = max(((int(m.group(1)), f) for f in os.listdir(MODELS_DIR)
-                if (m := re.fullmatch(rf"{kind}_v(\d+)\.pt", f))), default=None)
-    return os.path.join(MODELS_DIR, best[1]) if best else None
+    return next(iter(model_files(kind, ("pt",))), None)
+
+
+def have_torch():
+    """Is PyTorch installed? (without loading it)"""
+    from importlib.util import find_spec
+    return find_spec("torch") is not None
+
+
+def load_newest(paths, load_onnx, load_pt):
+    """The first of `paths` that loads and fits this version of the code, as
+    (model, path), or (None, None). The loaders return None for one that doesn't fit."""
+    skipped = None
+    for path in paths:
+        name = os.path.basename(path)
+        is_pt = not path.endswith(".onnx")
+        if not os.path.exists(path):
+            continue
+        if is_pt and not have_torch():
+            skipped = skipped or name
+            continue
+        try:
+            model = (load_pt if is_pt else load_onnx)(path)
+        except Exception as e:
+            print(f"{name} doesn't load ({type(e).__name__}: {str(e)[:120]})")
+            continue
+        if model is None:
+            continue
+        if is_pt:
+            print(f"{name} runs with PyTorch. For the packaged program: python tools/export_onnx.py")
+        elif skipped:
+            print(f"{skipped} is newer than {name} but needs PyTorch, or: python tools/export_onnx.py")
+        return model, path
+    if skipped:
+        print(f"{skipped} needs PyTorch, which isn't installed.")
+    return None, None
 
 
 def save_versioned(src_path, kind):
     """Keep every trained model: copy `src_path` to models/<kind>_v<N>.pt with the
     next free N, and return that path. (model.pt / audio_model.pt stay the
-    "current" copies run.py loads.)"""
-    import re
+    "current" copies.)"""
     import shutil
     os.makedirs(MODELS_DIR, exist_ok=True)
     nums = [int(m.group(1)) for f in os.listdir(MODELS_DIR)
@@ -159,6 +199,12 @@ BACKBONES = {  # torchvision name -> pretrained weights
 }
 
 
+def model_input(bgr):
+    """Captured frame -> the RGB image the network gets (uint8, IMG_SIZE square)."""
+    rgb = cv2.cvtColor(normalize_frame(bgr), cv2.COLOR_BGR2RGB)
+    return cv2.resize(rgb, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+
+
 def build_backbone(name="mobilenet_v3_large", pretrained=True):
     """Image -> feature vector network (the classifier layer removed)."""
     import torch
@@ -190,8 +236,7 @@ class Embedder:
         self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
     def _prep(self, bgr):
-        rgb = cv2.cvtColor(normalize_frame(bgr), cv2.COLOR_BGR2RGB)
-        x = cv2.resize(rgb, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+        x = model_input(bgr)
         x = (x.astype(np.float32) / 255.0 - self.mean) / self.std
         return x.transpose(2, 0, 1)
 
@@ -207,6 +252,65 @@ def make_head(dim=EMB_DIM):
     return nn.Sequential(
         nn.Dropout(0.3), nn.Linear(dim, 256), nn.ReLU(),
         nn.Dropout(0.3), nn.Linear(256, 1))
+
+
+def onnx_session(path, threads):
+    """ONNX Runtime on the CPU. Its threads sleep between frames instead of spinning."""
+    import onnxruntime as ort
+    o = ort.SessionOptions()
+    o.intra_op_num_threads, o.inter_op_num_threads = threads, 1
+    o.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return ort.InferenceSession(path, o, providers=["CPUExecutionProvider"])
+
+
+class OnnxVideoModel:
+    """Whole video model in one file: network, normalization and head."""
+
+    def __init__(self, path):
+        # more than 2 threads gain little on a network this small
+        self.session = onnx_session(path, int(os.environ.get("FOCUSFILTER_THREADS", 0))
+                                    or min(2, os.cpu_count() or 2))
+        self.meta = self.session.get_modelmeta().custom_metadata_map
+
+    def score(self, frame):
+        """Ad probability of a captured BGR frame."""
+        return float(self.session.run(None, {"image": model_input(frame)[None]})[0][0])
+
+
+class TorchVideoModel:
+    """The same from a .pt checkpoint (a model that was just trained)."""
+
+    def __init__(self, ck):
+        import torch
+        self.torch = torch
+        self.embedder = Embedder(ck)
+        self.head = make_head(ck["dim"])
+        self.head.load_state_dict(ck["head"])
+        self.head.eval()
+
+    def score(self, frame):
+        with self.torch.inference_mode():
+            x = self.torch.from_numpy(self.embedder.embed([frame]))
+            return self.torch.sigmoid(self.head(x)).item()
+
+
+def load_video_model(path=None):
+    """The video model run.py uses, or None: `path`, else the newest version, else
+    model.pt, else the previous one. Has score(frame) -> ad probability."""
+    def from_onnx(p):
+        m = OnnxVideoModel(p)
+        return m if m.meta.get("prep") == str(PREP_VERSION) else None
+
+    def from_pt(p):
+        import torch
+        ck = torch.load(p, map_location="cpu")
+        return TorchVideoModel(ck) if ck.get("prep") == PREP_VERSION else None
+
+    model, used = load_newest([path] if path else [*model_files("video"), MODEL_PATH, PREV_MODEL_PATH],
+                              from_onnx, from_pt)
+    if model:
+        print(f"Video model: {os.path.basename(used)}")
+    return model
 
 
 # ------------------------------------------------------------- decisions ---
@@ -671,6 +775,7 @@ class BrowserTarget:
         self.known[self.hwnd] = self.info["rel"]
         self.info["abs"] = video
         self.info.update(hwnd=self.hwnd, cls=_win_class(self.hwnd), title=_win_text(self.hwnd))
+        os.makedirs(os.path.dirname(REGION_PATH), exist_ok=True)
         with open(REGION_PATH, "w") as f:
             json.dump(self.info, f, indent=2)
 

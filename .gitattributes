@@ -2,6 +2,7 @@
 *.ps1 text eol=crlf
 *.jpg binary
 *.pt binary
+*.onnx binary
 mega/go.sh text eol=lf
 mega/requirements-mega.txt text eol=lf
 *.exe binary

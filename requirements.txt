@@ -1,4 +1,11 @@
 # Everything, including training and data collection.
 -r requirements-run.txt
+av==19.0.2
+torch==2.15.0
+torchvision==0.29.2
+# tools/export_onnx.py
+onnx==1.24.0
+onnxscript==0.7.2
+# collect.py
 requests
 yt-dlp

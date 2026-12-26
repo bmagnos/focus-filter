@@ -32,24 +32,33 @@ Hotkeys (work while the browser has focus):
         (short runs only) are saved to data/audio_auto_* for audio.py.
     Ctrl+C in this terminal to quit (sound is restored).
 """
+import sys
+
+# The packaged engine is one program, so these helpers are switches of it.
+if __name__ == "__main__":
+    if sys.argv[1:2] in (["--ctrl-c"], ["--stop-others"]):
+        import replace_old
+        sys.exit(replace_old.main(sys.argv[1:]))
+    if sys.argv[1:2] == ["--check-setup"]:
+        import check_setup
+        sys.exit(check_setup.main())
+
 import argparse
 import collections
 import csv
+import ctypes
 import os
 import re
 import signal
-import sys
 import time
 import tkinter as tk
 
 import cv2
 import numpy as np
-import torch
 
-from common import (DATA_DIR, MODEL_PATH, PREP_VERSION, PREV_MODEL_PATH, AdGate, AppWindow, TimedGate, BlackOverlay,
-                    latest_version,
-                    Capturer, Embedder, FreezeCheck, Hotkeys, Muter, find_video_rect, load_target,
-                    make_head, minimize_own_console, overlap, touches, window_at)
+from common import (DATA_DIR, AdGate, AppWindow, TimedGate, BlackOverlay,
+                    Capturer, FreezeCheck, Hotkeys, Muter, find_video_rect, load_target,
+                    load_video_model, minimize_own_console, overlap, touches, window_at)
 import paintings
 from replace_old import stop_others
 
@@ -96,7 +105,8 @@ def save_corrections(frames, label, prefix="fix_"):
             w.writerow(["file", "t", "label"])
         for t, fr in frames:
             name = f"{int(t * 1000)}.jpg"
-            cv2.imwrite(os.path.join(d, name), fr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            # not cv2.imwrite: it can't write to a folder with letters like é in its name
+            cv2.imencode(".jpg", fr, [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tofile(os.path.join(d, name))
             w.writerow([name, f"{t:.3f}", label])
     return len(frames)
 
@@ -145,25 +155,9 @@ def main():
 
     ui = AppWindow()
     ui.say("loading")
-    ck = None
-    # newest versioned model first, then model.pt, then the previous one
-    for path in [args.model] if args.model else [
-            x for x in (latest_version("video"), MODEL_PATH, PREV_MODEL_PATH) if x]:
-        try:
-            c = torch.load(path, map_location="cpu")
-        except Exception:
-            continue
-        if c.get("prep") == PREP_VERSION:
-            ck = c
-            print(f"Video model: {os.path.basename(path)}")
-            break
-    if ck is None:
+    video_model = load_video_model(args.model)
+    if video_model is None:
         sys.exit("No usable model for this code version. Run train.py.")
-    head = make_head(ck["dim"])
-    head.load_state_dict(ck["head"])
-    head.eval()
-    print("Loading image model...")
-    embedder = Embedder(ck)
     listener, audio_predict = None, None
     if args.audio_weight > 0:
         from audio import AudioListener, load_audio_model
@@ -646,8 +640,7 @@ def main():
             frame = cap.grab()
             recent.append((now, frame))
             check_frozen(frame, now)
-            with torch.inference_mode():
-                p = torch.sigmoid(head(torch.from_numpy(embedder.embed([frame])))).item()
+            p = video_model.score(frame)
             if listener is not None and now - st["audio_at"] >= AUDIO_EVERY_S:
                 wave, typical = listener.latest()
                 st["pa"] = None
@@ -696,6 +689,8 @@ def main():
             st["last_print"], st["checks"] = now, 0
 
     signal.signal(signal.SIGINT, lambda *_: root.quit())
+    # "ignore Ctrl+C" can be inherited from whatever started us; a newer copy stops us with it
+    ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False)
     if not target.hwnd:
         print("IDLE: waiting for a browser window. Open the game in Firefox, Chrome, Edge...")
     print("Running. F8 pause, F9 'it's wrong', F10 record as GAME, Ctrl+C quit.")
