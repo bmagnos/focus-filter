@@ -14,7 +14,7 @@
 # Needs nothing installed and no admin rights (except the one Microsoft installer
 # noted below). Everything goes in %USERPROFILE%\.focusfilter: delete that
 # folder to undo it. Kept out of the repo folder so paths stay short and OneDrive
-# doesn't sync a gigabyte of libraries. (Not in AppData: Store-packaged terminals
+# doesn't sync the libraries. (Not in AppData: Store-packaged terminals
 # redirect writes there, which breaks the Python install.)
 # From the first numbered release on, that release takes over: see Move-ToNewApp.
 #
@@ -75,7 +75,7 @@ function Test-SameFile([string]$Path, [string]$Id) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
     $b = [IO.File]::ReadAllBytes($Path)
     if ((Get-BlobId $b) -eq $Id) { return $true }
-    if ($Path -match '\.(pt|exe|ico|np[yz]|png|jpg)$') { return $false }
+    if ($Path -match '\.(pt|onnx|exe|ico|np[yz]|png|jpg)$') { return $false }
     $latin = [Text.Encoding]::GetEncoding(28591)   # keeps every byte as it is
     (Get-BlobId $latin.GetBytes($latin.GetString($b).Replace("`r`n", "`n"))) -eq $Id
 }
@@ -188,15 +188,18 @@ function Install-Libraries([switch]$Again) {
     $want = "$PyVer " + [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '')
     $have = if (Test-Path $Marker) { (Get-Content $Marker -Raw).Trim() } else { '' }
     # an interrupted reinstall by an older version can leave the marker but not the libraries
-    $gone = @('av', 'cv2', 'mss', 'numpy', 'psutil', 'torch' | Where-Object { -not (Test-Path (Join-Path $Venv "Lib\site-packages\$_\__init__.py")) })
+    $gone = @('comtypes', 'cv2', 'mss', 'numpy', 'onnxruntime', 'PIL', 'psutil', 'pycaw', 'pynput', 'soundcard' | Where-Object { -not (Test-Path (Join-Path $Venv "Lib\site-packages\$_\__init__.py")) })
     if ($Again -or $have -ne $want -or $gone -or -not (Test-Path $Py)) {
         # updating: a running copy has the old libraries open, so stop it first
         if (Test-Path $Py) {
             try { & $Py (Join-Path $Repo 'replace_old.py') } catch { $global:LASTEXITCODE = 1 }   # Python itself is broken
             if ($LASTEXITCODE -eq 3) { throw 'An older focusfilter is still running. Close its window and try again.' }
         }
+        $first = -not (Test-Path $Py)
         if (Test-Path $Marker) { Remove-Item $Marker }   # if this gets interrupted, it must start over
-        Write-Host 'First-time setup: downloads Python and the libraries (a few hundred MB). Only happens once.'
+        if ($first) { Write-Host 'First-time setup: downloads Python and the libraries (a few hundred MB). Only happens once.' }
+        elseif (-not $Again -and $have -and $have -ne $want) { Write-Host 'This version of focusfilter needs other libraries than the last one. Downloading them now: a few minutes, only this once.' }
+        else { Write-Host 'Some libraries are missing or damaged. Downloading them again: a few minutes.' }
         New-Item -ItemType Directory -Force $Base | Out-Null
         if ($Again) { Remove-Downloads }
 
@@ -235,7 +238,7 @@ function Install-Libraries([switch]$Again) {
         Write-Host '[3/4] Installing the libraries (the slow part)...'
         Invoke-Checked 'Installing the libraries' { & $uv pip install --python $Py --only-binary :all: -r $Reqs }
 
-        # torch needs Microsoft's C++ runtime, and a recent one: an old install lacks
+        # onnxruntime needs Microsoft's C++ runtime, and a recent one: an old install lacks
         # the last two files. Most PCs are fine, a brand new one may have none.
         $sys32 = Join-Path $env:SystemRoot 'System32'
         $dlls = 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140_atomic_wait.dll', 'vcruntime140_threads.dll'
@@ -254,7 +257,7 @@ function Install-Libraries([switch]$Again) {
             if ($p.ExitCode -notin 0, 1638, 3010) { throw "The Microsoft runtime install failed (exit code $($p.ExitCode))." }
         }
 
-        # 4. load everything once, which also fetches the image model (21 MB)
+        # 4. load everything once
         Write-Host '[4/4] Checking that it all loads...'
         Push-Location $Repo
         try { Invoke-Checked 'The check' { & $Py check_setup.py } } finally { Pop-Location }
@@ -269,12 +272,6 @@ function Remove-Downloads {
     foreach ($d in 'python', 'cache', "uv-$UvVer") {
         $p = Join-Path $Base $d
         if (Test-Path $p) { Remove-Item $p -Recurse -Force }
-    }
-    # the image model: its name ends with the start of its SHA-256
-    $hub = if ($env:TORCH_HOME) { $env:TORCH_HOME } else { Join-Path $env:USERPROFILE '.cache\torch' }
-    foreach ($f in @(Get-ChildItem (Join-Path $hub 'hub\checkpoints\mobilenet_v3_*.pth') -ErrorAction SilentlyContinue)) {
-        if ($f.BaseName -match '-([0-9a-f]{8})$' -and
-            (Get-FileHash $f.FullName -Algorithm SHA256).Hash.Substring(0, 8) -ne $Matches[1]) { Remove-Item $f.FullName -Force }
     }
 }
 
@@ -431,6 +428,14 @@ function Get-NewProcess([string[]]$Name) {
     }
 }
 
+# Lets the new app stop itself, so that the sound comes back. True if nothing of it is left.
+function Stop-NewApp([string]$Exe, [string]$Arguments) {
+    $p = Start-Process (Join-Path $NewApp $Exe) $Arguments -PassThru -WindowStyle Hidden -WorkingDirectory $Base
+    [void]$p.Handle
+    if (-not $p.WaitForExit(150000)) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; return $false }
+    $p.ExitCode -eq 0 -and -not @(Get-NewProcess 'FocusFilter', 'engine')
+}
+
 function Test-NewApp([string]$Version) {
     foreach ($f in 'FocusFilter.exe', 'engine\engine.exe', 'VERSION') {
         if (-not (Test-Path -LiteralPath (Join-Path $NewApp $f) -PathType Leaf)) { return $false }
@@ -552,7 +557,11 @@ function Move-ToNewApp {
             (Test-NewApp ([IO.File]::ReadAllText((Join-Path $NewApp 'VERSION')).Trim()))
         # moved before, and an old download was opened again: the new app updates itself
         if (-not $there) {
-            if ($running) { throw 'the new version is already running' }
+            if ($running) {   # installed by hand, and open
+                Write-Host 'Closing the open FocusFilter...'
+                if (-not (Stop-NewApp 'FocusFilter.exe' '--quit')) { throw 'the new version is running and could not be closed' }
+                $running = $false
+            }
             Write-Host "Updating focusfilter to version $version..."
             Add-Type -Path (Join-Path $App 'launcher\Updater.cs') -ReferencedAssemblies 'System.Web.Extensions'
             $setup = [Updater]::Download('0.0.0', $null)
@@ -585,6 +594,7 @@ function Move-ToNewApp {
         $why = $_.Exception.GetBaseException().Message
         try {
             if (-not $running) {
+                if (@(Get-NewProcess 'engine')) { [void](Stop-NewApp 'engine\engine.exe' '--stop-others') }
                 foreach ($p in @(Get-NewProcess 'FocusFilter', 'engine')) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
             }
             foreach ($l in $links.Keys) {
@@ -712,6 +722,7 @@ try {
             exit $LASTEXITCODE
         }
     }
+    # before the libraries: a release brings its own
     if (-not $Here -and -not $SetupOnly -and $RunArgs -notcontains '--help' -and
         $Repo.TrimEnd('\') -eq $App.TrimEnd('\') -and (Move-ToNewApp)) { exit 0 }
     Install-Libraries
