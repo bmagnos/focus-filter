@@ -16,6 +16,8 @@
 # folder to undo it. Kept out of the repo folder so paths stay short and OneDrive
 # doesn't sync a gigabyte of libraries. (Not in AppData: Store-packaged terminals
 # redirect writes there, which breaks the Python install.)
+# From the first numbered release on, that release takes over: see Move-ToNewApp.
+#
 #   start.bat                 set up if needed, then run
 #   start.bat --setup-only    set up and check, don't run
 #   start.bat --here          run this folder as it is: no update, no shortcut (for development)
@@ -36,6 +38,9 @@ $PyVer  = 'cpython-3.13.18-windows-x86_64-none'  # x64 also on ARM laptops (emul
 $App    = Join-Path $Base 'app'               # the installed copy
 $Source = 'bmagnos/focus-filter'
 $Branch = if ($env:FOCUSFILTER_BRANCH) { $env:FOCUSFILTER_BRANCH } else { 'main' }
+$NewApp = if ($env:FOCUSFILTER_INSTALL) { $env:FOCUSFILTER_INSTALL } else { Join-Path $env:LOCALAPPDATA 'Programs\FocusFilter' }
+$User   = if ($env:FOCUSFILTER_USER) { $env:FOCUSFILTER_USER } else { Join-Path $Base 'user' }
+$Move   = Join-Path $Base 'migrate'           # what is needed to clean up after moving to a release
 $Skip   = '^training/'                        # 40 MB that is only needed for retraining
 # --installed and --updated are internal: this script handing over to the installed copy
 $RunArgs   = @($args | Where-Object { $_ -notin '--setup-only', '--here', '--installed', '--updated' })
@@ -413,7 +418,272 @@ function Test-OldLauncher {
     return $false
 }
 
+# ---- Moving to the numbered releases ----
+# Releases are a normal Windows app with its own setup, in $NewApp, and the user's files in
+# $User. When there is one, this installs it, copies the user's files, starts it and makes
+# sure that it runs. Only then does the old installation go, after this window has closed.
+# Whatever fails before that: the old installation is untouched and starts as always.
+
+# The new app's processes that are running
+function Get-NewProcess([string[]]$Name) {
+    foreach ($p in @(Get-Process -Name $Name -ErrorAction SilentlyContinue)) {
+        if ("$($p.Path)".StartsWith($NewApp.TrimEnd('\') + '\', 'OrdinalIgnoreCase')) { $p }
+    }
+}
+
+function Test-NewApp([string]$Version) {
+    foreach ($f in 'FocusFilter.exe', 'engine\engine.exe', 'VERSION') {
+        if (-not (Test-Path -LiteralPath (Join-Path $NewApp $f) -PathType Leaf)) { return $false }
+    }
+    [IO.File]::ReadAllText((Join-Path $NewApp 'VERSION')).Trim() -eq $Version
+}
+
+function Get-Hash([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $s = [IO.File]::OpenRead($Path)
+    try { [BitConverter]::ToString($sha.ComputeHash($s)).Replace('-', '') } finally { $s.Dispose(); $sha.Dispose() }
+}
+
+# Copies the user's files out of the old app and checks every copy. Files that were changed
+# or added there go to .focusfilter\replaced. Returns what was copied; -Done is such a list
+# from before, those files are not copied again.
+function Copy-UserFiles($Done) {
+    $was = @{}
+    foreach ($d in @($Done)) { if ($d) { $was[$d.path] = $d } }
+    $ours = @{}
+    try {
+        foreach ($f in ([IO.File]::ReadAllText((Join-Path $App 'installed.json')) | ConvertFrom-Json).files) { $ours[$f.path] = $f.sha }
+    } catch { }   # damaged list: everything counts as the user's
+    $day = Get-Date -Format yyyyMMdd
+    foreach ($f in @(Get-ChildItem -LiteralPath $App -Recurse -File -Force)) {
+        $rel = $f.FullName.Substring($App.TrimEnd('\').Length + 1)
+        $path = $rel.Replace('\', '/')
+        if ($path -match '(^|/)__pycache__/|^paintings/.*\.tmp$|^(replay_cache|audio_cache)/|^(installed\.json|replay_cache\.npz)$|\.old$') { continue }
+        $mine = $path -match '^(data|paintings)/|^region\.json$'
+        if (-not $mine -and $ours[$path] -and (Test-SameFile $f.FullName $ours[$path])) { continue }
+        $hash = Get-Hash $f.FullName
+        if ($was[$path] -and $was[$path].hash -eq $hash -and (Test-Path -LiteralPath $was[$path].to)) { $was[$path]; continue }
+        $to = if ($mine) { Join-Path $User $rel } else { Join-Path $Base "replaced\$day-old-app\$rel" }
+        if ($path -match '^data/' -and (Test-Path -LiteralPath $to) -and (Get-Hash $to) -ne $hash) {   # keep both
+            $n = 1
+            do {
+                $to = Join-Path $User ("data\from_old_$day" + $(if ($n -gt 1) { "_$n" }) + $rel.Substring(4)); $n++
+            } while ((Test-Path -LiteralPath $to) -and (Get-Hash $to) -ne $hash)
+        }
+        if (-not (Test-Path -LiteralPath $to) -or (-not $mine -and (Get-Hash $to) -ne $hash)) {
+            New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+            Copy-Item -LiteralPath $f.FullName "$to.part" -Force
+            if ((Get-Hash "$to.part") -ne $hash) { throw "$path could not be copied" }
+            Move-Item -LiteralPath "$to.part" $to -Force
+        }   # else: there already, and for paintings and the region the new app's own one counts
+        @{ path = $path; hash = $hash; to = $to }
+    }
+}
+
+# Where shortcuts to FocusFilter can be: desktop, start menu, taskbar
+function Get-ShortcutFolders {
+    if ($env:FOCUSFILTER_DESKTOP) { return @($env:FOCUSFILTER_DESKTOP, (Join-Path $env:FOCUSFILTER_DESKTOP 'Programs')) }   # a test
+    @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'),
+      (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))
+}
+
+# Starts the new app and watches that it and its engine stay up. -Open: it is open
+# already, then a second start only shows its window and ends.
+function Start-NewApp([switch]$Open) {
+    $names = 'FOCUSFILTER_UI', 'FOCUSFILTER_UI_HWND', 'FOCUSFILTER_FROM', 'FOCUSFILTER_USER', 'PYTHONIOENCODING', 'PYTHONUNBUFFERED'
+    $keep = @{}
+    foreach ($n in $names) { $keep[$n] = [Environment]::GetEnvironmentVariable($n) }
+    $how = @{ FilePath = (Join-Path $NewApp 'FocusFilter.exe'); WorkingDirectory = $NewApp; PassThru = $true }
+    if ($RunArgs) { $how.ArgumentList = @($RunArgs | ForEach-Object { if ("$_" -match '\s') { "`"$_`"" } else { "$_" } }) }
+    try {
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $null) }
+        if ($env:FOCUSFILTER_HOME -or $keep['FOCUSFILTER_USER']) { $env:FOCUSFILTER_USER = $User }
+        $p = Start-Process @how
+        [void]$p.Handle   # or it has no exit code later
+    } finally {
+        foreach ($n in $names) { [Environment]::SetEnvironmentVariable($n, $keep[$n]) }
+    }
+    $since = $null
+    foreach ($i in 1..240) {   # the first start of a new program can be slow
+        Start-Sleep -Milliseconds 500
+        $engine = @(Get-NewProcess 'engine')
+        if ($p.HasExited) {
+            if ($Open -and $engine -and $p.ExitCode -eq 0) { return }
+            throw "it stopped (exit code $($p.ExitCode))"
+        }
+        if ($engine -and -not $since) { $since = Get-Date }
+        if ($since -and -not $engine) { throw 'its engine stopped' }
+        if ($since -and ((Get-Date) - $since).TotalSeconds -ge 30) { return }
+    }
+    throw 'its engine did not start'
+}
+
+# True if the new app is running and this script is finished
+function Move-ToNewApp {
+    # a test must say where everything goes
+    if ($env:FOCUSFILTER_HOME -and -not ($env:FOCUSFILTER_INSTALL -and $env:FOCUSFILTER_DESKTOP -and $env:FOCUSFILTER_RELEASES)) { return $false }
+    try {
+        $from = if ($env:FOCUSFILTER_RELEASES) { $env:FOCUSFILTER_RELEASES.TrimEnd('/') } else { "https://api.github.com/repos/$Source" }
+        if ($env:FOCUSFILTER_RELEASES -and $from -notmatch '^http://(127\.0\.0\.1|localhost)(:\d+)?$') { return $false }
+        $r = Get-Web "$from/releases/latest" | ConvertFrom-Json
+        if ($r.draft -or $r.prerelease -or "$($r.tag_name)" -notmatch '^v(\d+\.\d+\.\d+)$') { return $false }
+        $version = $Matches[1]
+    } catch { return $false }   # no release yet, or no connection
+    $failed = Join-Path $Base 'migrate-failed.txt'
+    if ((Test-Path -LiteralPath $failed) -and (Get-Item -LiteralPath $failed).LastWriteTime -gt (Get-Date).AddDays(-1) -and
+        "$(Get-Content -LiteralPath $failed -TotalCount 1)" -eq $version) { return $false }   # not a long download at every start
+
+    $lock = New-Object Threading.Mutex($false, 'Local\FocusFilterMigrate')
+    $mine = $false
+    $links = @{}
+    $setup = $null
+    $running = $true
+    try {
+        try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+        if (-not $mine) { return $false }
+        foreach ($d in 'app', 'env', 'python', 'cache') {   # these go: nothing to keep may be in there
+            $d = (Join-Path $Base $d) + '\'
+            if ("$User\".StartsWith($d, 'OrdinalIgnoreCase') -or "$NewApp\".StartsWith($d, 'OrdinalIgnoreCase')) { throw 'the folders overlap' }
+        }
+        $running = [bool]@(Get-NewProcess 'FocusFilter', 'engine')
+        $note = Join-Path $Base 'migrated.txt'
+        $before = if (Test-Path -LiteralPath $note) { [IO.File]::ReadAllText($note).Trim() } else { '' }
+        $there = $before -and (Test-Path -LiteralPath (Join-Path $NewApp 'VERSION')) -and
+            (Test-NewApp ([IO.File]::ReadAllText((Join-Path $NewApp 'VERSION')).Trim()))
+        # moved before, and an old download was opened again: the new app updates itself
+        if (-not $there) {
+            if ($running) { throw 'the new version is already running' }
+            Write-Host "Updating focusfilter to version $version..."
+            Add-Type -Path (Join-Path $App 'launcher\Updater.cs') -ReferencedAssemblies 'System.Web.Extensions'
+            $setup = [Updater]::Download('0.0.0', $null)
+            $version = $setup.Version
+            foreach ($d in Get-ShortcutFolders) {   # as they are, in case it doesn't work out
+                $l = Join-Path $d 'FocusFilter.lnk'
+                $links[$l] = if (Test-Path -LiteralPath $l) { [IO.File]::ReadAllBytes($l) } else { $null }
+            }
+            Write-Host 'Installing it...'
+            $a = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS=no'   # no /RELAUNCH: the files come first
+            if ($env:FOCUSFILTER_INSTALL) { $a += " /DIR=`"$NewApp`"" }
+            $p = Start-Process $setup.File $a -PassThru -WorkingDirectory $Base
+            [void]$p.Handle
+            if (-not $p.WaitForExit(900000)) {
+                & (Join-Path $env:SystemRoot 'System32\taskkill.exe') /T /F /PID $p.Id | Out-Null
+                throw 'the setup did not finish'
+            }
+            if ($p.ExitCode -ne 0) { throw "the setup failed (exit code $($p.ExitCode))" }
+            if (-not (Test-NewApp $version)) { throw 'the setup left it incomplete' }
+        }
+        if (Test-Path $Py) {   # nothing may write to the old files any more
+            & $Py (Join-Path $App 'replace_old.py') $App | ForEach-Object { Write-Host $_ }
+            if ($LASTEXITCODE -ne 0) { throw 'the old version is still running' }
+        }
+        Write-Host 'Copying your corrections and paintings...'
+        $files = @(Copy-UserFiles)
+        Write-Host 'Starting the new version...'
+        Start-NewApp -Open:$running
+    } catch {
+        $why = $_.Exception.GetBaseException().Message
+        try {
+            if (-not $running) {
+                foreach ($p in @(Get-NewProcess 'FocusFilter', 'engine')) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+            }
+            foreach ($l in $links.Keys) {
+                if ($links[$l]) { [IO.File]::WriteAllBytes($l, $links[$l]) }
+                elseif (Test-Path -LiteralPath $l) { Remove-Item -LiteralPath $l -Force }
+            }
+            [IO.File]::WriteAllText($failed, "$version`r`n$why")
+        } catch { }
+        Write-Host "Couldn't move to the new version ($why). Starting the version that's here."
+        return $false
+    } finally {
+        if ($setup) { $setup.Dispose() }
+        if ($mine) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+    # The old files are in use until this window has closed, so another process removes them
+    try {
+        New-Item -ItemType Directory -Force $Move | Out-Null
+        $script = Join-Path $Move 'start.ps1'
+        Copy-Item -LiteralPath (Join-Path $App 'start.ps1') $script -Force
+        $state = @{ version = $version; wait = @($PID, $env:FOCUSFILTER_UI | Where-Object { $_ }); files = $files }
+        [IO.File]::WriteAllText((Join-Path $Move 'state.json'), ($state | ConvertTo-Json -Depth 4))
+        Start-Process (Join-Path $PSHOME 'powershell.exe') "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" --finish" -WindowStyle Hidden -WorkingDirectory $Base
+    } catch { Write-Host "Couldn't remove the old version ($($_.Exception.Message))." }
+    return $true
+}
+
+# Links to other folders are removed, never followed
+function Remove-Tree([string]$Path) {
+    $d = New-Object IO.DirectoryInfo $Path
+    if (-not $d.Exists) { return }
+    if (-not ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        foreach ($x in $d.GetDirectories()) { Remove-Tree $x.FullName }
+        foreach ($f in $d.GetFiles()) { $f.Attributes = 'Normal'; $f.Delete() }
+    }
+    $d.Attributes = 'Directory'
+    [IO.Directory]::Delete($Path)
+}
+
+# start.ps1 --finish, from .focusfilter\migrate: removes the old installation. It can be
+# started again if it was cut off.
+function Complete-Migration {
+    $state = [IO.File]::ReadAllText((Join-Path $Move 'state.json')) | ConvertFrom-Json
+    foreach ($id in @($state.wait)) { try { [void](Get-Process -Id $id -ErrorAction Stop).WaitForExit(60000) } catch { } }
+    $gone = Join-Path $Base 'removed'
+    $until = (Get-Date).AddMinutes(30)
+    $lock = New-Object Threading.Mutex($false, 'Local\FocusFilterUpdate')   # not during an update of the old one
+    while ($true) {
+        $mine = $false
+        $moved = New-Object Collections.ArrayList
+        try {
+            try { $mine = $lock.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $mine = $true }
+            if (-not $mine) { throw 'busy' }
+            if (-not (Test-Path -LiteralPath (Join-Path $NewApp 'engine\engine.exe')) -or
+                -not (Test-Path -LiteralPath (Join-Path $NewApp 'FocusFilter.exe'))) { return }   # removed again: keep the old one
+            # anything that was added since is copied too
+            if (Test-Path -LiteralPath $App) { $state.files = @(Copy-UserFiles $state.files) }
+            foreach ($d in Get-ShortcutFolders) {
+                foreach ($l in @(Get-ChildItem -LiteralPath $d -Filter '*.lnk' -File -ErrorAction SilentlyContinue)) {
+                    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($l.FullName)
+                    if ($s.TargetPath -ne (Join-Path $App 'FocusFilter.exe')) { continue }
+                    $s.TargetPath = Join-Path $NewApp 'FocusFilter.exe'
+                    $s.WorkingDirectory = $NewApp
+                    $s.IconLocation = "$($s.TargetPath),0"
+                    $s.Save()
+                }
+            }
+            # Renaming fails if anything in a folder is in use, so it is all of them or none
+            New-Item -ItemType Directory -Force $gone | Out-Null
+            $dirs = @('app', 'env', 'python', 'cache') + @(Get-ChildItem -LiteralPath $Base -Directory -Filter 'uv-*' | ForEach-Object { $_.Name })
+            foreach ($d in $dirs) {
+                $a = Join-Path $Base $d; $b = Join-Path $gone "$d-$([Guid]::NewGuid().ToString('N'))"
+                if (-not (Test-Path -LiteralPath $a)) { continue }
+                [IO.Directory]::Move($a, $b)
+                [void]$moved.Add(@($a, $b))
+            }
+            break
+        } catch {
+            foreach ($m in $moved) { try { [IO.Directory]::Move($m[1], $m[0]) } catch { } }
+            if ((Get-Date) -gt $until) { return }
+        } finally {
+            if ($mine) { $lock.ReleaseMutex() }
+        }
+        Start-Sleep -Seconds 5
+    }
+    [IO.File]::WriteAllText((Join-Path $Base 'migrated.txt'), $state.version)
+    foreach ($f in 'shortcut.txt', 'migrate-failed.txt') { Remove-Item (Join-Path $Base $f) -Force -ErrorAction SilentlyContinue }
+    if (-not $env:FOCUSFILTER_HOME) {     # not in a test
+        $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\FocusFilter'
+        if ((Get-ItemProperty $key -ErrorAction SilentlyContinue).InstallLocation -eq $App) { Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    foreach ($i in 1..10) {
+        try { Remove-Tree $gone; break } catch { if ($i -eq 10) { throw }; Start-Sleep -Seconds 5 }
+    }
+    Remove-Tree $Move   # last: as long as it is there, this can be started again
+}
+
 try {
+    if ($args -contains '--finish') { Complete-Migration; exit 0 }
     if ([Environment]::OSVersion.Version.Build -lt 19041) {
         throw 'focusfilter needs Windows 10 version 2004 or newer.'
     }
@@ -442,6 +712,8 @@ try {
             exit $LASTEXITCODE
         }
     }
+    if (-not $Here -and -not $SetupOnly -and $RunArgs -notcontains '--help' -and
+        $Repo.TrimEnd('\') -eq $App.TrimEnd('\') -and (Move-ToNewApp)) { exit 0 }
     Install-Libraries
     if (-not $Here -and -not $SetupOnly -and $Repo.TrimEnd('\') -eq $App.TrimEnd('\')) { Remove-OldCopies }   # before the note is changed
     if (-not $Here) { Add-DesktopShortcut }
