@@ -1,6 +1,6 @@
 ; Inno Setup script for FocusFilter-Setup.exe. build.ps1 calls it and defines:
 ;   AppVersion   from the file VERSION
-;   Files        folder with FocusFilter.exe, engine\ and VERSION
+;   Files        folder with FocusFilter.exe, engine\ (with engine\browser) and VERSION
 ;   Picture      image for the first and the last page
 ;   TEST         optional: another name and entry in the list of apps, shortcuts only in
 ;                FOCUSFILTER_DESKTOP, and it refuses to run without the test variables
@@ -55,15 +55,15 @@ LZMANumBlockThreads=1
 [Messages]
 SetupWindowTitle=%1
 WelcomeLabel1=Install {#AppName}
-WelcomeLabel2=FocusFilter blocks the commercials in live streams: it turns the sound off and shows a painting until the show is back.%n%nClick Install. It only takes a minute.
+WelcomeLabel2=FocusFilter is a browser for live streams that blocks the commercials: it turns the sound off and shows a painting until the show is back.%n%nClick Install. It only takes a minute.
 FinishedHeadingLabel=FocusFilter is ready
-FinishedLabel=You find it on your desktop and in the start menu.%n%nOpen your stream in Chrome, Edge or Firefox, and FocusFilter does the rest.
-FinishedLabelNoIcons=You find it on your desktop and in the start menu.%n%nOpen your stream in Chrome, Edge or Firefox, and FocusFilter does the rest.
+FinishedLabel=You find it on your desktop and in the start menu.%n%nOpen it, go to your stream and press play. It does the rest.
+FinishedLabelNoIcons=You find it on your desktop and in the start menu.%n%nOpen it, go to your stream and press play. It does the rest.
 ClickFinish=
 ClickNext=
 WinVersionTooLowError=FocusFilter needs Windows 10, version 2004 or newer. Please install the updates for Windows first, then open this setup again.
 OnlyOnTheseArchitectures=FocusFilter needs a 64-bit version of Windows.
-PreparingDesc=Closing FocusFilter if it is open. This can take a minute.
+PreparingDesc=Getting everything ready. This can take a minute.
 ConfirmUninstall=Remove %1 from this computer?
 UninstalledAll=%1 has been removed.
 
@@ -74,8 +74,8 @@ Source: "{#Files}\FocusFilter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Files}\VERSION"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{#Desktop}\{#AppName}"; Filename: "{app}\FocusFilter.exe"; WorkingDir: "{app}"; Comment: "Blocks commercials in live streams"; Check: WantDesktop
-Name: "{#Programs}\{#AppName}"; Filename: "{app}\FocusFilter.exe"; WorkingDir: "{app}"; Comment: "Blocks commercials in live streams"
+Name: "{#Desktop}\{#AppName}"; Filename: "{app}\FocusFilter.exe"; WorkingDir: "{app}"; Comment: "Live streams without the commercials"; Check: WantDesktop
+Name: "{#Programs}\{#AppName}"; Filename: "{app}\FocusFilter.exe"; WorkingDir: "{app}"; Comment: "Live streams without the commercials"
 
 [Run]
 Filename: "{app}\FocusFilter.exe"; Description: "Start FocusFilter"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
@@ -119,6 +119,43 @@ begin
       mbError, MB_OK, IDOK);
     Result := False;
   end;
+end;
+
+{ The browser itself is a part of Windows: Edge WebView2. Windows 11 always has it, Windows 10
+  nearly always. Where it is missing, Microsoft's own small setup adds it. }
+function HasWebView: Boolean;
+var
+  Key, V: String;
+begin
+#ifdef TEST
+  if GetEnv('FOCUSFILTER_TEST_WEBVIEW') <> '' then
+  begin
+    Result := FileExists(GetEnv('FOCUSFILTER_TEST_WEBVIEW'));
+    Exit;
+  end;
+#endif
+  Key := 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+  Result := (RegQueryStringValue(HKLM32, Key, 'pv', V) or RegQueryStringValue(HKCU, Key, 'pv', V)) and (V <> '') and (V <> '0.0.0.0');
+end;
+
+function AddWebView: Boolean;
+var
+  Url: String;
+  Code: Integer;
+begin
+  Result := HasWebView;
+  if Result then Exit;
+  Url := 'https://go.microsoft.com/fwlink/p/?LinkId=2124703';
+#ifdef TEST
+  if GetEnv('FOCUSFILTER_TEST_WEBVIEW_URL') <> '' then Url := GetEnv('FOCUSFILTER_TEST_WEBVIEW_URL');
+#endif
+  try
+    DownloadTemporaryFile(Url, 'MicrosoftEdgeWebview2Setup.exe', '', nil);
+    Exec(ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe'), '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  except
+    Log('WebView2: ' + GetExceptionMessage);
+  end;
+  Result := HasWebView;
 end;
 
 procedure InitializeWizard;
@@ -187,7 +224,13 @@ begin
   Result := '';
   AppDir := ExpandConstant('{app}');
   Update := FileExists(AppDir + '\FocusFilter.exe');
-  if not QuitApp(AppDir, '--quit') or not SetAside(AppDir) then
+  if not AddWebView then
+  begin
+    AppDir := '';     { nothing has been touched yet }
+    Result := 'FocusFilter needs a part from Microsoft (Edge WebView2), and it could not be downloaded.' + #13#10#13#10 +
+      'Check the internet connection and open this setup again.';
+  end
+  else if not QuitApp(AppDir, '--quit') or not SetAside(AppDir) then
     Result := Running;
 end;
 
@@ -218,7 +261,7 @@ end;
 
 { ---- removing it ---- }
 
-{ The same folder as in launcher\FocusFilter.cs }
+{ The same folder as in browser\Program.cs }
 function UserDir: String;
 var
   Home: String;
@@ -235,6 +278,9 @@ procedure DeleteUserData(Dir: String);
 begin
   DelTree(Dir + '\data', True, True, True);
   DelTree(Dir + '\paintings', True, True, True);
+  DelTree(Dir + '\browser', True, True, True);
+  DeleteFile(Dir + '\sites.json');
+  DeleteFile(Dir + '\browser-log.txt');
   DeleteFile(Dir + '\region.json');
   DeleteFile(Dir + '\settings.json');
   DeleteFile(Dir + '\settings.json.tmp');
@@ -252,12 +298,12 @@ procedure CurUninstallStepChanged(Step: TUninstallStep);
 begin
   if Step = usUninstall then
   begin
-    if not QuitApp(ExpandConstant('{app}'), '--quit --forget-startup') then
+    if not QuitApp(ExpandConstant('{app}'), '--quit') then
     begin
       SuppressibleMsgBox(Running, mbError, MB_OK, IDOK);
       Abort;
     end;
-    DeleteData := DirExists(UserDir) and (SuppressibleMsgBox('Keep your corrections, settings and paintings?' + #13#10#13#10 +
+    DeleteData := DirExists(UserDir) and (SuppressibleMsgBox('Keep your saved sites, sign-ins and paintings?' + #13#10#13#10 +
       'Yes: they are there again if you install FocusFilter later.' + #13#10 + 'No: they are deleted for good.',
       mbConfirmation, MB_YESNO, IDYES) = IDNO);
   end;

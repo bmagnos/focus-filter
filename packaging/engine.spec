@@ -1,4 +1,4 @@
-# PyInstaller recipe for engine\engine.exe: run.py, its libraries, the newest models and the
+# PyInstaller recipe for engine\engine.exe: ahead.py, its libraries, the newest models and the
 # list of paintings in one folder. Called by build.ps1, which sets FOCUSFILTER_VERSION.
 import os
 import re
@@ -37,33 +37,34 @@ def licences():
 
 
 a = Analysis(
-    [os.path.join(ROOT, "run.py")],
+    [os.path.join(ROOT, "ahead.py")],
     pathex=[ROOT],
     datas=[(newest("video"), "models"), (newest("audio"), "models"),
            (os.path.join(ROOT, "paintings.json"), ".")] + licences(),
-    hiddenimports=[     # what PyInstaller doesn't find by itself; also modules that run.py only loads for a switch
+    hiddenimports=[     # what PyInstaller doesn't find by itself
         "secrets",      # numpy.random's compiled part needs it
     ],
     excludes=[
         # training and data collection
         "torch", "torchvision", "av", "onnx", "onnxscript", "train", "collect", "breaks", "replay", "mine", "yt_dlp",
-        # parts of the libraries that run.py never reaches
+        # screen capture, overlay and hotkeys of run.py: the browser has no use for them
+        "tkinter", "_tkinter", "PIL.ImageTk", "PIL.ImageGrab", "mss", "pynput", "pycaw", "comtypes", "soundcard", "psutil",
+        # parts of the libraries that are never reached
         "numpy.f2py", "numpy.testing", "onnxruntime.quantization", "onnxruntime.tools", "onnxruntime.transformers",
         "PIL.AvifImagePlugin", "PIL._avif", "PIL.ImageQt", "setuptools", "pkg_resources",
         # only Windows' own curl goes online
         "ssl", "_ssl", "_hashlib",
-        "asyncio", "multiprocessing", "sqlite3", "tkinter.test", "test", "unittest", "pydoc", "doctest", "lib2to3",
+        "asyncio", "multiprocessing", "sqlite3", "test", "unittest", "pydoc", "doctest", "lib2to3",
     ],
     noarchive=False,
     optimize=0,
 )
 
 UNUSED = re.compile("|".join((
-    r"^cv2/opencv_videoio_ffmpeg.*\.dll$",             # video files; run.py only resizes pictures
+    r"^cv2/opencv_videoio_ffmpeg.*\.dll$",             # video files; only pictures are read here
     r"^onnxruntime/capi/onnxruntime\.dll$",            # for C programs: the .pyd holds all of it
     r"^(libscipy_openblas|msvcp140-)[^/]*\.dll$",      # second copies, numpy loads those in numpy.libs
     r"^lib(crypto|ssl)-.*\.dll$",
-    r"^_?tcl_data/(tzdata|msgs|opt[^/]*|http[^/]*)/", r"^_?tk_data/(demos|images|msgs)/",
 )), re.I)
 
 
@@ -92,7 +93,7 @@ exe = EXE(
     a.scripts,
     exclude_binaries=True,
     name="engine",
-    console=True,      # FocusFilter.exe starts it without a window; Ctrl+C stops it
+    console=True,      # FocusFilter.exe starts it without a window and talks to it through stdin and stdout
     upx=False,         # packed programs look suspicious to antivirus software
     icon=os.path.join(ROOT, "launcher", "FocusFilter.ico"),
     version=version_info,

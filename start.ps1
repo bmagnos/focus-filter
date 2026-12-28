@@ -594,7 +594,6 @@ function Move-ToNewApp {
         $why = $_.Exception.GetBaseException().Message
         try {
             if (-not $running) {
-                if (@(Get-NewProcess 'engine')) { [void](Stop-NewApp 'engine\engine.exe' '--stop-others') }
                 foreach ($p in @(Get-NewProcess 'FocusFilter', 'engine')) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
             }
             foreach ($l in $links.Keys) {

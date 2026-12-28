@@ -32,17 +32,6 @@ Hotkeys (work while the browser has focus):
         (short runs only) are saved to data/audio_auto_* for audio.py.
     Ctrl+C in this terminal to quit (sound is restored).
 """
-import sys
-
-# The packaged engine is one program, so these helpers are switches of it.
-if __name__ == "__main__":
-    if sys.argv[1:2] in (["--ctrl-c"], ["--stop-others"]):
-        import replace_old
-        sys.exit(replace_old.main(sys.argv[1:]))
-    if sys.argv[1:2] == ["--check-setup"]:
-        import check_setup
-        sys.exit(check_setup.main())
-
 import argparse
 import collections
 import csv
@@ -50,6 +39,7 @@ import ctypes
 import os
 import re
 import signal
+import sys
 import time
 import tkinter as tk
 

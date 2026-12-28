@@ -19,6 +19,14 @@ $InnoUrl = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innos
 $InnoSha = 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c'
 $InnoBy  = 'CN=Pyrsys B.V.,*'
 
+# Parts of the browser, pinned in the same way. To take a newer one, change all three.
+$Parts = @{
+    webview2 = @('1.0.4443.33', 'a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b',
+        'https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/{0}/microsoft.web.webview2.{0}.nupkg')
+    ublock   = @('2026.1223.54', '23786d6edc047dbb0705bfa23b1abaea564e0569baa8868599f858c35450ebb5',
+        'https://github.com/uBlockOrigin/uBOL-home/releases/download/{0}/uBOLite_{0}.chromium.zip')
+}
+
 function Invoke-Tool([string]$What, [string]$File) {
     $ErrorActionPreference = 'Continue'   # messages on stderr are no reason to stop
     & $File @args | Out-Host
@@ -87,6 +95,27 @@ function Get-Inno {
     $iscc
 }
 
+# The folder with one of $Parts. Unpacked anew each time: the browser adds files to uBlock's.
+function Get-Part([string]$Name) {
+    $version, $sha, $url = $Parts[$Name]
+    $file = Join-Path $Work "$Name-$version.zip"
+    if (-not (Test-Path -LiteralPath $file)) {
+        Write-Host "Getting $Name $version"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -UseBasicParsing -Uri ($url -f $version) -OutFile "$file.part"
+        Move-Item -LiteralPath "$file.part" $file -Force
+    }
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $sha) {
+        Remove-Item -LiteralPath $file -Force
+        throw "The download of $Name is damaged or not the expected file."
+    }
+    $dir = Join-Path $Work $Name
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($file, $dir)
+    $dir
+}
+
 # The picture on the left of the first and last page
 function New-WizardImage([string]$File) {
     Add-Type -AssemblyName System.Drawing
@@ -123,6 +152,8 @@ try {
 
     $py = Get-Environment
     $iscc = Get-Inno
+    $sdk = Get-Part webview2
+    $ublock = Get-Part ublock
 
     Write-Host "Building the engine $version"
     $env:PYTHONDONTWRITEBYTECODE = '1'
@@ -144,7 +175,7 @@ try {
     $env:FOCUSFILTER_USER = Join-Path $Work 'check'
     try { Invoke-Tool 'The check of the engine' $engine --check-setup } finally { $env:FOCUSFILTER_USER = $before }
 
-    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'launcher\build.ps1') -Out (Join-Path $app 'FocusFilter.exe') | Out-Host
+    & (Join-Path $PSHOME 'powershell.exe') -NoProfile -ExecutionPolicy Bypass -File (Join-Path $Root 'browser\build.ps1') -Sdk $sdk -Ublock $ublock -Out $app | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'Building FocusFilter.exe failed.' }
     [IO.File]::WriteAllText((Join-Path $app 'VERSION'), "$version`r`n")
 

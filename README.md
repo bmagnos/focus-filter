@@ -1,84 +1,98 @@
-# focusfilter
+# FocusFilter
 
-Real-time commercial blocker for live streams on Windows. It watches the video playing
-in the browser, and when an ad break starts it blacks out the picture and mutes the sound
-until the show is back. Works on live streams, typically reacts in 1 to 2 seconds, and runs
-on a laptop CPU.
+A browser for live streams on Windows that blocks the commercials. When an ad break starts,
+it covers the video with a painting and mutes the sound until the show is back. It looks a
+few seconds ahead in the stream, so the cover is there from the first frame of the break. The
+detection runs on a laptop CPU: no video or sound leaves the PC.
 
-Python, PyTorch, OpenCV, Win32.
+C#, WebView2, JavaScript, Python, PyTorch, ONNX Runtime, OpenCV.
+
+## Install
+
+Windows 10 (2004) or later, 64-bit.
+
+1. Download [FocusFilter-Setup.exe](https://github.com/bmagnos/focus-filter/releases/latest/download/FocusFilter-Setup.exe)
+   and open it. The program is not code-signed yet, so Windows shows "Windows protected your
+   PC". Choose **More info**, then **Run anyway**.
+2. Click **Install**.
+3. Open FocusFilter, go to your stream and press play.
+
+It tells you when there is a new version, and is removed under Settings > Apps. See
+[docs/USAGE.md](docs/USAGE.md) for the buttons and keys.
 
 ## How it works
 
 ![Image, audio and timing models feeding one decision](docs/how-it-works.png)
 
-- **Image model**: frozen MobileNetV3 features with a small trained classifier on top, up to
-  8 frames per second.
-- **Audio model**: small classifier on 1-second chunks of system audio. Quiet audio and crowd
-  noise are weighted down.
-- **Timing model**: semi-Markov model of how long play and ad breaks last. Shifts the score
-  toward whichever is more likely at that point.
-- **Decision**: 2-second average with separate on/off thresholds and minimum durations, so it
-  doesn't flicker.
+- **Looking ahead**: streams reach the player in small pieces, several seconds before they are
+  shown. Each piece also goes to a second, hidden player that runs about 5 seconds ahead. What
+  it shows now is what the viewer sees 5 seconds later.
+- **Image model**: MobileNetV3 features with a small trained classifier on top, about 8 frames
+  per second.
+- **Audio model**: small classifier on 1-second pieces of sound. Quiet audio and crowd noise
+  count less.
+- **Timing model**: semi-Markov model of how long the show and ad breaks last. Extra evidence
+  for whichever is more likely at that point.
+- **Decision**: every score is evidence for or against a commercial. Once there is enough of
+  it, the program looks back for the moment where the evidence turned, and the browser makes
+  the cut on that frame.
 
 ## Implementation notes
 
-**Overlay.** The black window covers the same pixels that are being captured. It is excluded
-from screen capture with `SetWindowDisplayAffinity`, so the models still see the stream
-underneath and can detect when the show returns.
+**Browser.** A small C# window around WebView2, the browser engine that is part of Windows.
+uBlock Origin Lite is built in. On top of it, pop-ups, jumps to other sites, downloads and
+notification requests are blocked.
 
-**Video detection.** No manual setup. The player is located as the largest moving rectangle in
-the browser window and tracked through resizing, scrolling and fullscreen.
+**Staying exact.** The hidden player and the visible one share the same clock, the time in the
+stream. A cut is a stream time, and it is applied in the callback of the frame that has it.
+If the player keeps too little in store to look ahead, it is slowed down a little until it has
+enough.
+
+**Two processes.** The detector is a separate Python program without a window. If it stops, the
+cover and the mute are removed and it is started again.
 
 **Training data.** Labels come from the source: official full-broadcast uploads have the ads
-cut out, and commercial compilations are all ads. Corrections made with a hotkey while watching
-are saved and weighted higher in the next training run.
+cut out, and commercial compilations are all ads.
 
 **Normalization.** Shows and ads come from sources with different video quality, which a model
 can learn instead of the content. Every frame is reduced to the same resolution in training
 and live.
 
-**Offline testing.** `replay.py` splices ads into a recorded broadcast and runs the live decision
-code on it with models that haven't seen those files. Thresholds were tuned this way.
+**Setup.** One command builds the setup from source: PyInstaller for the detector, Inno Setup for
+the rest, with all downloads pinned. Updates come from GitHub Releases, are checked against a
+SHA-256 and keep the old version if anything goes wrong.
 
 ## Results
 
-| Test | Ads caught | Show blocked |
+| Test | Ads covered | Show hidden |
 |---|---|---|
-| Simulated streams, 72 min, without timing model | 95.2% | 1.4% |
+| Full TV broadcast from 2008, 3 hours, 24 breaks | 98% | 2% |
 | Single frames, 5-fold cross-validation by video | 92.9% | 3.8% |
-| Full TV broadcast from 2008, 3 hours | 97.2% | 10.2% |
 
-The broadcast test excludes studio segments. The included models are trained on sports
-broadcasts; for other content, collect matching data and retrain ([docs/USAGE.md](docs/USAGE.md)).
+The broadcast was not used for training, but the thresholds were chosen on it. It excludes
+studio segments. The included models are trained on sports broadcasts; for other content,
+collect matching data and retrain ([docs/USAGE.md](docs/USAGE.md)).
 
-## Install
-
-Windows 10 (2004) or later. Nothing else has to be installed first.
-
-1. Download [FocusFilter.exe](https://github.com/bmagnos/focus-filter/raw/main/FocusFilter.exe)
-   and open it.
-2. Click **Install FocusFilter**. It downloads Python, the libraries and the trained models
-   (2 to 10 minutes, about 1 GB on disk), then starts.
-3. From then on, use the **FocusFilter** icon on the desktop.
-
-The program is not code-signed yet, so Windows shows "Windows protected your PC" the first
-time. Choose **More info**, then **Run anyway**. The source is in [launcher/](launcher).
-
-The window shows what it is doing and how to use it. Closing it stops the program. It updates
-itself on start and can be removed under Settings > Apps.
-
-See [docs/USAGE.md](docs/USAGE.md) for hotkeys, options and training.
+Copy-protected video, as on the big subscription services, is left alone: ads in it are not
+blocked.
 
 ## Layout
 
 | | |
 |---|---|
-| `run.py` | main program |
-| `launcher/`, `start.ps1` | app window, installer, updates |
-| `common.py` | capture, overlay, decision logic, timing model |
+| `browser/` | the app: window, early look at the stream, clean view, start page |
+| `ahead.py` | the detector: scores and decision |
+| `common.py`, `audio.py` | models, timing model, training of the audio model |
 | `paintings.py`, `paintings.json` | paintings shown during breaks, downloaded from museum sites |
-| `train.py`, `audio.py` | model training and evaluation |
-| `collect.py`, `mine.py` | dataset collection |
+| `packaging/`, `tools/release.ps1` | building the setup, preparing a release |
+| `train.py`, `collect.py`, `mine.py` | model training and dataset collection |
 | `replay.py`, `eval_timing.py` | offline tests |
 | `mega/` | fine-tuning the full image model on a GPU machine |
 | `training/features.npz` | extracted training features (source footage is copyrighted and not included) |
+| `run.py`, `launcher/`, `start.ps1` | the first version, which covers the video in any browser by watching the screen |
+
+## Included software
+
+The setup contains [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) (GPLv3,
+unmodified) and Microsoft's WebView2 libraries. The licences of these and of the Python
+libraries are in the installed folder, under `engine`.

@@ -19,9 +19,12 @@ from paintings import HERE, USER_DIR
 
 WINDOWS = hasattr(ctypes, "windll")
 if WINDOWS:
-    import tkinter as tk
+    try:
+        import tkinter as tk
 
-    import mss
+        import mss
+    except ImportError:      # the browser's detector is packed without them
+        tk = mss = None
     # Real pixels everywhere, so Tk coordinates match the screen capture.
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)

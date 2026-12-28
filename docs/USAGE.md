@@ -1,54 +1,69 @@
-# Using focusfilter
+# Using FocusFilter
 
-How to install, run and retrain it. For what it is and how it works, see the
+How to install, use and retrain it. For what it is and how it works, see the
 [README](../README.md).
 
-## Start it on any Windows laptop
+## Install
 
-Download [FocusFilter.exe](https://github.com/bmagnos/focus-filter/raw/main/FocusFilter.exe),
-open it and click **Install FocusFilter**. That one file is enough, and nothing needs to be
-installed first, not even Python. It downloads the program with the trained models, its own
-Python and the libraries (2 to 10 minutes, about 1 GB on disk), checks that everything
-loads, and starts. Cloning the repo and starting `FocusFilter.exe` from there does the same.
+Download [FocusFilter-Setup.exe](https://github.com/bmagnos/focus-filter/releases/latest/download/FocusFilter-Setup.exe),
+open it and click **Install**. The download is about 55 MB, and it takes about 200 MB once
+installed. It needs no administrator rights and nothing else has to be installed first.
 
-The file is not code-signed, so Windows shows "Windows protected your PC" the first time:
-choose **More info**, then **Run anyway**. If a PC refuses it completely, clone or download
-the repo and double-click `start.bat`: it does the same in a terminal.
+- The file is not code-signed, so Windows shows "Windows protected your PC" the first time:
+  choose **More info**, then **Run anyway**.
+- Windows 10 on some PCs lacks WebView2, the browser engine from Microsoft. The setup then
+  gets it from Microsoft.
+- Windows "N" editions first need the Media Feature Pack (Settings > Apps > Optional
+  features). The setup says so if it's missing.
+- **Updates**: a blue bar at the top says when there is a new version. **Update** installs it and
+  opens FocusFilter again. Nothing is installed without that click.
+- **Older versions**, from before there was a setup, move to this one by themselves the next time
+  they are started. Corrections and paintings are kept.
+- **Remove it** under Settings > Apps > FocusFilter. It asks whether to keep your saved sites,
+  sign-ins and paintings.
 
-- The window shows the current state and how to use it. Closing it stops everything and
-  turns the sound back on. If something fails, the full log is `%USERPROFILE%\.focusfilter\log.txt`
-  (**Show technical details**).
-- The first start puts a **FocusFilter** shortcut on the desktop and in the start menu; use
-  that from then on. It starts the installed copy in `%USERPROFILE%\.focusfilter\app`, so the
-  downloaded file can be deleted afterwards.
-- Every start checks GitHub for a new version and installs it: only the files that
-  changed are downloaded. Without a connection it starts the version that's there.
-- Every start also checks the installed files and replaces missing or damaged ones. If
-  the program can't start because Python or a library is broken, those are installed again.
-- Running `FocusFilter.exe` from any other download, older or newer, updates that same
-  installed copy and points the shortcut to it. Downloads from before December 25,
-  2026 can't update themselves: download it again once. Other
-  copies in Downloads, Desktop and Documents are moved to the Recycle Bin at the next
-  start, and corrections saved in them to the installed copy. Git clones and folders
-  that contain anything else are left alone.
-- If you changed a file in the installed copy, the next start replaces it and keeps yours in
-  `%USERPROFILE%\.focusfilter\replaced`. To work on the code, use your own clone and
-  start it with `.\start.bat --here` (or `python run.py`), which never updates.
-- From PowerShell, options are passed on to `run.py`, for example `.\start.bat --no-timing`.
-- Starting it again, or starting a newer version, replaces the copy that's
-  already running: the old one closes and the sound comes back first.
-- `.\start.bat --setup-only` sets up and checks without starting.
-- To remove it: Settings > Apps > FocusFilter > Uninstall. That deletes everything in
-  `%USERPROFILE%\.focusfilter`, including corrections saved in `app\data`.
-- A brand new PC may also need Microsoft's Visual C++ runtime; it installs that too, and
-  Windows asks for permission (click Yes).
-- Windows "N" editions first need the Media Feature Pack (Settings > Apps >
-  Optional features). The script says so if it's missing.
+## Watch something
 
-Needs Windows 10 version 2004 or newer, so the overlay can be hidden from
-screen capture. The trained models are in the repo, so sections 1 and 2 below
-are only for retraining (the training footage isn't included). They need your own Python 3.13 with
-`pip install -r requirements.txt`.
+Type an address on the start page and press play. The dot next to the address says what is
+going on:
+
+| | |
+|---|---|
+| Getting ready | the video was found. It only watches until the show has been on for 15 seconds |
+| On | commercials will be blocked |
+| Ad blocked | a break is covered and muted |
+| Can't block here | this player gives no early look at the stream |
+| Protected video | copy-protected, so it is left alone |
+
+| Button | Key | |
+|---|---|---|
+| Wrong | F9 | it's wrong right now: covers or uncovers at once, and trusts you for 15 seconds |
+| Pause | F8 | stop blocking, and go on |
+| Clean view | F10 | only the video. Move the mouse to the top for the toolbar |
+| Full screen | F11 | the player's own button works too |
+| Eraser | | click things on the page to remove them. They stay away on that site |
+| Star | | keep this site on the start page |
+
+- The sound is used from your first click on the page. Before that, only the picture is.
+- A live stream may be moved back a few seconds, or run slightly slower for a while, to get
+  enough of it in store.
+- Pop-ups, jumps to other sites and downloads are blocked. A bar says so, and has a button to
+  open the page anyway.
+- During a break, the player's own buttons at the bottom of the video still work.
+
+Each break shows a different Renaissance painting with a short note about it. `paintings.json`
+lists 612 of them, all public domain, with links to the museums that own them (National
+Gallery of Art, The Met, Rijksmuseum, Art Institute of Chicago, Cleveland Museum of Art). They are
+downloaded in the background, one every few seconds, a few hundred MB in all.
+
+Your files are in `%USERPROFILE%\.focusfilter\user`: saved sites, sign-ins, paintings, and
+`browser-log.txt` with what happened since the last start. None of it is uploaded.
+
+## Build it
+
+See [packaging/README.md](../packaging/README.md) for the setup and [RELEASING.md](RELEASING.md)
+for a release. Sections 1 and 2 are only for retraining. They need Python 3.13 with
+`pip install -r requirements.txt`. The trained models are in the repo, the training footage isn't.
 
 ## 1. Collect training data (automatic)
 
@@ -78,18 +93,23 @@ minute or two. Use `--aug 0` for about 2x faster extraction at some cost
 in robustness. It reports accuracy on held-out YouTube videos the model
 never saw.
 
-## 3. Run
+Then run `python tools/export_onnx.py`: the app uses the `.onnx` files.
 
-Open the game in Firefox, Chrome, Edge or another browser, then start
-`FocusFilter.exe` (or `python run.py` in your own environment).
+## The first version: `run.py`
+
+It watches the screen instead of the stream, and covers the video in Firefox, Chrome, Edge or
+another browser. It reacts 1 to 2 seconds after a break starts. It runs from a clone, after
+`pip install -r requirements-run.txt`.
+
+Open the stream in a browser, then start `python run.py`. It needs Windows 10 version 2004 or
+newer, so the overlay can be hidden from screen capture.
 
 It never asks you to mark anything. It waits until a browser window is on screen,
 attaches to it, finds the playing video in it, and keeps following it: moving or resizing the window, fullscreen, theatre mode,
 scrolling. The video has to be playing and not covered by another window to be
-found. Its own window may lie over the video: it is left out of the picture that is
-analysed. If it ever sticks to a wrong area, start it with `.\start.bat --forget`.
+found. If it ever sticks to a wrong area, start it with `--forget`.
 
-It starts by only watching. Ad breaks are blocked once the game itself has been
+It starts by only watching. Ad breaks are blocked once the show itself has been
 on steadily for 15 seconds, and it starts over like that for another page or
 window. F9 skips the wait.
 
@@ -107,7 +127,7 @@ During a break the whole video is covered. The player's own buttons still work: 
 mouse to the bottom edge of the video and that strip opens up. Clicks always go through
 the painting to the page.
 
-While it's running (the window has buttons for the first two):
+While it's running:
 
 - **F8**: pause/resume.
 - **F9**: "it's wrong right now". This flips the state immediately and saves
@@ -115,7 +135,7 @@ While it's running (the window has buttons for the first two):
   in training, so run `train.py` again now and then.
 - **F10**: "record as GAME". Keeps the video shown and saves up to 60 s of
   frames as game corrections.
-- **Close the window**: quit. Sound is restored. (Ctrl+C when started from a terminal.)
+- **Ctrl+C**: quit. Sound is restored.
 
 How it decides:
 
@@ -138,20 +158,14 @@ It also labels data by itself while it runs: short ad-like blips during play
 are saved as game frames, and odd frames deep inside a break as ad frames
 (`data/auto_<date>/`, `data/audio_auto_<date>/`).
 
-Each break shows a different Renaissance painting, with a short note about it.
-`paintings.json` lists 612 of them, all public domain, with links to the museums
-that own them (National Gallery of Art, The Met, Rijksmuseum, Art Institute of
-Chicago, Cleveland Museum of Art). The images are not in the repo: they are downloaded
-in the background while it runs, one every few seconds, into `paintings/` (a few
-hundred MB). Until the first ones are there, the overlay is black.
-`python paintings.py` fetches them all at once. To add your own, put images and a
+To add your own, put images and a
 `credits.json` in `paintings/`: a list of
 `{"file": "a.jpg", "title": "...", "artist": "...", "date": "...", "note": "..."}`.
 
 ## Models
 
 Trained models are versioned in `models/` (`video_v1.pt`, `video_v2.pt`, ...,
-`audio_v1.pt`, ...). `run.py` loads the highest-numbered one of each kind, so
+`audio_v1.pt`, ...). The app loads the highest-numbered `.onnx` of each kind, so
 going back to an older model means moving the newer file out of `models/`.
 Files in a subfolder such as `models/held_back/` are never loaded.
 

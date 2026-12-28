@@ -1,6 +1,5 @@
-"""Used by start.ps1 and for testing a build (engine.exe --check-setup): load every
-library and model run.py needs, and score one blank frame and some noise. Covers
-nothing, mutes nothing, captures nothing."""
+"""Used by start.ps1: load every library and model run.py needs, and score one
+blank frame and some noise. Covers nothing, mutes nothing, captures nothing."""
 import sys
 
 

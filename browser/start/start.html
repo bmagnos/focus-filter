@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en"><meta charset="utf-8"><title>FocusFilter</title>
+<style>
+  body { margin: 0; min-height: 100vh; background: #101114; color: #eceef2; font: 16px "Segoe UI", sans-serif; display: flex; flex-direction: column; align-items: center; }
+  h1 { margin: 13vh 0 6px; font-size: 34px; font-weight: 600; }
+  p { margin: 0 0 30px; color: #9aa0ab; }
+  form { width: min(620px, 86vw); }
+  input { width: 100%; box-sizing: border-box; padding: 14px 20px; font: inherit; font-size: 17px; color: #fff; background: #1b1d22; border: 1px solid #30343d; border-radius: 26px; outline: 0; }
+  input:focus { border-color: #5b8cff; }
+  #sites { display: flex; flex-wrap: wrap; justify-content: center; gap: 18px; width: min(860px, 90vw); margin-top: 42px; }
+  .site { position: relative; width: 150px; padding: 20px 10px 14px; box-sizing: border-box; text-align: center; background: #1b1d22; border-radius: 14px; cursor: pointer; }
+  .site:hover { background: #24272e; }
+  .pic { width: 60px; height: 60px; margin: 0 auto 12px; border-radius: 16px; font-size: 28px; font-weight: 600; line-height: 60px; }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 6px; padding: 2px 4px; outline: 0; }
+  .name[contenteditable=true] { background: #0c0d10; text-overflow: clip; }
+  .site button { position: absolute; top: 6px; width: 26px; height: 26px; border: 0; border-radius: 13px; background: none; color: #9aa0ab; font: 13px "Segoe MDL2 Assets"; cursor: pointer; opacity: 0; }
+  .site:hover button, .site button:focus { opacity: 1; }
+  .site button:hover { background: #3a3f4a; color: #fff; }
+  ol { width: min(560px, 86vw); margin: 56px 0 40px; padding-left: 24px; color: #9aa0ab; line-height: 1.55; } li { margin-bottom: 8px; } b { color: #d5d9e0; font-weight: 600; }
+  .drop { right: 6px; } .edit { left: 6px; }
+</style>
+<h1>What are you watching?</h1>
+<p id="hint"></p>
+<form><input id="q" placeholder="Type an address or search" autocomplete="off" spellcheck="false" autofocus></form>
+<div id="sites"></div>
+<ol>
+  <li>Go to your stream here and <b>press play</b>. For the first 15 seconds or so FocusFilter only watches.</li>
+  <li>When commercials start, it covers them with a painting and turns the sound off. <b>The show comes back by itself.</b></li>
+  <li>If it gets it wrong, click the <b>Wrong</b> button at the top right, or press <b>F9</b>.</li>
+  <li><b>F10</b> shows only the video, <b>F11</b> is full screen. Close the window to stop.</li>
+</ol>
+<script>
+  const say = (m) => chrome.webview.postMessage(JSON.stringify(m)), $ = (x) => document.getElementById(x);
+  document.forms[0].onsubmit = (e) => { e.preventDefault(); if ($("q").value.trim()) say({ go: $("q").value }); };
+  function draw(sites) {
+    $("hint").textContent = sites.length ? "Your saved sites" : "Open a site and press the star to keep it here.";
+    $("sites").replaceChildren(...sites.map((s) => {
+      const d = document.createElement("div"), pic = document.createElement("div"), name = document.createElement("div"), drop = document.createElement("button"), edit = document.createElement("button");
+      let h = 0; for (const c of s.url) h = (h * 31 + c.charCodeAt(0)) % 360;
+      d.className = "site"; d.title = s.url; pic.className = "pic"; pic.style.background = `hsl(${h} 45% 38%)`; name.className = "name";
+      drop.className = "drop"; drop.textContent = "\uE711"; drop.title = "Remove"; edit.className = "edit"; edit.textContent = "\uE70F"; edit.title = "Rename";
+      pic.textContent = [...s.name][0].toUpperCase(); name.textContent = s.name;
+      d.onclick = () => { if (name.contentEditable !== "true") say({ go: s.url }); };
+      drop.onclick = (e) => { e.stopPropagation(); say({ drop: s.url }); };
+      edit.onclick = (e) => { e.stopPropagation(); name.contentEditable = "true"; name.focus(); getSelection().selectAllChildren(name); };
+      name.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); name.blur(); } };
+      name.onblur = () => { if (name.contentEditable === "true") { name.contentEditable = "false"; say({ rename: s.url, name: name.textContent }); } };
+      d.append(pic, name, edit, drop);
+      return d;
+    }));
+  }
+  chrome.webview.addEventListener("message", (e) => { if (e.data.sites) draw(e.data.sites); });
+  say({ hello: 1 });
+</script>
+</html>

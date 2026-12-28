@@ -1,10 +1,8 @@
 """Starting focusfilter replaces a copy that is already running (any version, from
-any folder): "python run.py" or the packaged engine.exe. run.py calls stop_others()
-once it is ready to take over. An installer or start.ps1 can do the same before it
-changes the files the old copy has open:
+any folder). run.py calls stop_others() once it is ready to take over. start.ps1 does
+the same before it changes the files the old copy has open:
 
     python replace_old.py [FOLDER]            only copies running from FOLDER
-    engine.exe --stop-others [FOLDER]
 
 The old copy is asked to quit through its app window's event, or gets a Ctrl+C in its
 own console, so it shuts down normally and puts the sound back the way it was. Only if
@@ -41,31 +39,9 @@ def _is_run_py(p):
         return False
 
 
-HELPERS = ("--ctrl-c", "--stop-others", "--check-setup")  # switches of run.py that don't block anything
-
-
-def _is_engine(p):
-    """The packaged program: an engine.exe with our files next to it."""
-    try:
-        if p.name().lower() != "engine.exe" or p.cmdline()[1:2] and p.cmdline()[1] in HELPERS:
-            return False
-        d = os.path.dirname(p.exe())
-        return any(os.path.exists(os.path.join(d, sub, "paintings.json")) for sub in ("_internal", ""))
-    except (psutil.Error, OSError):
-        return False
-
-
-def _in_folder(p, folder):
-    """Does a running copy run from this folder? (engine.exe sits one folder deeper)"""
-    d, want = _folder(p), os.path.normcase(os.path.realpath(folder))
-    return d == want or _is_engine(p) and os.path.dirname(d) == want
-
-
 def _folder(p):
     """The folder a running copy was started from ("" if it can't be read)."""
     try:
-        if p.name().lower() == "engine.exe":
-            return os.path.normcase(os.path.dirname(os.path.realpath(p.exe())))
         script = next((a for a in p.cmdline()[1:] if not a.startswith("-")), "")
         return os.path.normcase(os.path.dirname(os.path.realpath(os.path.join(p.cwd(), script))))
     except (psutil.Error, OSError):
@@ -80,8 +56,8 @@ def _own():
 
 def find_others(folder=None):
     mine = _own()
-    return [p for p in psutil.process_iter() if p.pid not in mine and (_is_run_py(p) or _is_engine(p))
-            and (folder is None or _in_folder(p, folder))]
+    return [p for p in psutil.process_iter() if p.pid not in mine and _is_run_py(p)
+            and (folder is None or _folder(p) == os.path.normcase(os.path.realpath(folder)))]
 
 
 def _launchers(p):
@@ -125,9 +101,8 @@ def _ctrl_c(pid):
 
 
 def _send_ctrl_c(pid):
-    # packaged, sys.executable is engine.exe: run.py passes the switch on to main()
-    me = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
-    subprocess.run([*me, "--ctrl-c", str(pid)], creationflags=0x08000000, timeout=15)  # no window
+    subprocess.run([sys.executable, os.path.abspath(__file__), "--ctrl-c", str(pid)],
+                   creationflags=0x08000000, timeout=15)  # no window
 
 
 def _ask_to_quit(window):
@@ -187,10 +162,9 @@ def stop_others(wait_s=8.0, folder=None):
 
 
 def main(args):
-    """Exit code. args: [FOLDER], --stop-others [FOLDER] or --ctrl-c PID."""
+    """Exit code. args: [FOLDER] or --ctrl-c PID."""
     if args[:1] == ["--ctrl-c"]:
         return _ctrl_c(int(args[1]))
-    args = args[args[:1] == ["--stop-others"]:]
     return 0 if stop_others(folder=args[0] if args else None) else 3  # 3 = still running (1 would be any crash)
 
 
